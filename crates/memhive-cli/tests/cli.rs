@@ -17,6 +17,7 @@ fn setup_register_search_and_validate() {
 
     let setup = memhive()
         .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", temp.path())
         .args([
             "setup",
             "--root",
@@ -188,6 +189,7 @@ fn unknown_project_is_not_inferred_from_name() {
     let root = temp.path().join("root");
     memhive()
         .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", temp.path())
         .args([
             "setup",
             "--root",
@@ -216,6 +218,7 @@ fn resume_challenge_and_handover_without_reading_every_record() {
     fs::create_dir_all(&workspace).unwrap();
     memhive()
         .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", temp.path())
         .args([
             "setup",
             "--root",
@@ -296,6 +299,7 @@ fn document_ingest_stays_proposed() {
     fs::create_dir_all(&workspace).unwrap();
     memhive()
         .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", temp.path())
         .args([
             "setup",
             "--root",
@@ -359,6 +363,7 @@ fn decision_transition_updates_current_and_compact_apply_needs_review() {
     fs::create_dir_all(&workspace).unwrap();
     memhive()
         .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", temp.path())
         .args([
             "setup",
             "--root",
@@ -410,7 +415,197 @@ fn decision_transition_updates_current_and_compact_apply_needs_review() {
     assert!(!apply.status.success());
 }
 
-#[allow(dead_code)]
-fn _paths() -> PathBuf {
-    PathBuf::from(".")
+#[test]
+fn install_copies_skill_and_merges_cursor_and_codex() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let home = temp.path().join("agent-home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(
+        home.join(".cursor").join("mcp.json"),
+        r#"{
+  "mcpServers": {
+    "keep-me": { "command": "keep.exe", "args": [] }
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        home.join(".codex").join("config.toml"),
+        "[mcp_servers.keep_me]\ncommand = \"keep.exe\"\nargs = []\n",
+    )
+    .unwrap();
+
+    let install = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .args(["install", "--mcp", "--skill"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let agents_skill = home
+        .join(".agents")
+        .join("skills")
+        .join("miv")
+        .join("SKILL.md");
+    let claude_skill = home
+        .join(".claude")
+        .join("skills")
+        .join("miv")
+        .join("SKILL.md");
+    assert!(agents_skill.is_file());
+    assert!(claude_skill.is_file());
+    assert!(home
+        .join(".agents")
+        .join("skills")
+        .join("miv")
+        .join(".memhive-skill")
+        .is_file());
+
+    let cursor: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor").join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(cursor["mcpServers"]["keep-me"]["command"], "keep.exe");
+    assert!(cursor["mcpServers"]["miv"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("memhive"));
+
+    let codex = fs::read_to_string(home.join(".codex").join("config.toml")).unwrap();
+    assert!(codex.contains("[mcp_servers.keep_me]"));
+    assert!(codex.contains("[mcp_servers.miv]"));
+}
+
+#[test]
+fn install_dry_run_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let home = temp.path().join("agent-home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+
+    let install = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .args(["install", "--mcp", "--skill", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(!home.join(".agents").join("skills").join("miv").exists());
+    assert!(!home.join(".cursor").join("mcp.json").exists());
+}
+
+#[test]
+fn uninstall_removes_owned_skill_and_miv_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let home = temp.path().join("agent-home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::write(
+        home.join(".cursor").join("mcp.json"),
+        r#"{
+  "mcpServers": {
+    "keep-me": { "command": "keep.exe", "args": [] }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let install = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .args(["install", "--mcp", "--skill", "--only", "cursor"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let uninstall = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .arg("uninstall")
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!home.join(".agents").join("skills").join("miv").exists());
+    let cursor: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor").join("mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(cursor["mcpServers"]["keep-me"]["command"], "keep.exe");
+    assert!(cursor["mcpServers"].get("miv").is_none());
+}
+
+#[test]
+fn setup_with_agent_home_does_not_require_real_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let root = temp.path().join("root");
+    let home = temp.path().join("agent-home");
+    fs::create_dir_all(&home).unwrap();
+    let setup = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .args([
+            "setup",
+            "--root",
+            root.to_str().unwrap(),
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    assert!(home
+        .join(".agents")
+        .join("skills")
+        .join("miv")
+        .join("SKILL.md")
+        .is_file());
+}
+
+#[test]
+fn skill_install_does_not_create_claude_code_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let home = temp.path().join("agent-home");
+    fs::create_dir_all(&home).unwrap();
+    let install = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .env("MEMHIVE_AGENT_HOME", &home)
+        .args(["install", "--mcp", "--skill"])
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(home
+        .join(".claude")
+        .join("skills")
+        .join("miv")
+        .join("SKILL.md")
+        .is_file());
+    assert!(!home.join(".claude.json").exists());
 }

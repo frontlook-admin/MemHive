@@ -47,12 +47,13 @@ Machine-specific settings are stored in the user configuration directory, not in
 
 Setup is safe to rerun. Existing Markdown is not overwritten.
 
-Generate an MCP configuration with `memhive mcp config <client>`. The [agent setup guide](integrations/mcp/README.md) covers Cursor, Codex, Gemini, Claude, GitHub Copilot, and Caveman.
+Setup installs the `miv` skill into `~/.agents/skills/miv` and `~/.claude/skills/miv`, then merges the `miv` MCP server into detected local agents. Re-run `memhive install` after moving the binary. `memhive mcp config <client>` still prints a snippet for a manual merge. The [agent setup guide](integrations/mcp/README.md) covers Cursor, Codex, Gemini, Claude, GitHub Copilot, and Caveman.
 
 ## Implemented commands
 
 ```text
 memhive setup
+memhive install [--only <client>] [--dry-run] [--mcp] [--skill] [--hooks]
 memhive register <workspace>
 memhive projects
 memhive current
@@ -89,7 +90,7 @@ memhive preferences
 
 `memhive compact` without `--dry-run` or `--apply --review` returns an explicit error.
 
-`memhive uninstall` removes machine configuration only. It does not delete the knowledge root.
+`memhive uninstall` removes machine configuration and MemHive-owned skill, MCP, and hook entries. It does not delete the knowledge root.
 
 ## Authority
 

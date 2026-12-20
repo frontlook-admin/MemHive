@@ -1,30 +1,39 @@
 # Connect MemHive to your agent
 
-Install MemHive, then run `memhive setup` and register the workspace with `memhive register <workspace>`. Generate a snippet from the installed binary:
+Install MemHive, then run `memhive setup` and register the workspace with `memhive register <workspace>`. Setup installs the `miv` skill and merges the `miv` MCP server into detected local agents.
 
 ```powershell
+memhive setup
+memhive install
+memhive install --only cursor --mcp --skill
 memhive mcp config codex
-memhive mcp config cursor --workspace 'G:\Repos\Example Project'
 ```
 
-The snippet uses the absolute path to the executable. Merge its `miv` entry into your client configuration and restart or reload the client.
+`memhive install` writes the skill once to the shared roots that agents already read:
 
-| Local agent | Generator | Where to add the entry |
-| --- | --- | --- |
-| Cursor | `memhive mcp config cursor` | Workspace `.cursor/mcp.json` or user `~/.cursor/mcp.json` |
-| Codex desktop and Codex CLI | `memhive mcp config codex` | `~/.codex/config.toml`. The CLI also accepts `codex mcp add miv -- memhive mcp serve`. [Codex MCP](https://developers.openai.com/codex/mcp) |
-| Gemini CLI and Gemini Code Assist agent mode | `memhive mcp config gemini` | `~/.gemini/settings.json`. Gemini CLI also reads `.gemini/settings.json` in the workspace. [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/), [Gemini Code Assist](https://docs.cloud.google.com/gemini/docs/codeassist/use-agentic-chat-pair-programmer) |
-| Claude Desktop | `memhive mcp config claude-desktop` | On Windows, `%APPDATA%\Claude\claude_desktop_config.json`. [Claude Desktop local servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers) |
-| Claude Code CLI | `memhive mcp config claude-code` | Workspace `.mcp.json`. For user-wide registration, run `claude mcp add --scope user --transport stdio miv -- memhive mcp serve`. [Claude Code MCP](https://code.claude.com/docs/en/mcp) |
-| GitHub Copilot in VS Code | `memhive mcp config vs-code` | Workspace `.vscode/mcp.json` or the user file opened by **MCP: Open User Configuration**. [VS Code MCP](https://code.visualstudio.com/docs/agent-customization/mcp-servers) |
-| GitHub Copilot CLI | `memhive mcp config copilot-cli` | `~/.copilot/mcp-config.json`. The CLI also accepts `copilot mcp add miv -- memhive mcp serve`. [Copilot CLI MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
-| Caveman and ultracave | Use the generator for the host agent | Keep the Caveman skill enabled and add the optional [miv skill](../skills/miv/SKILL.md) in the same host. |
+- `~/.agents/skills/miv` for Cursor, Codex, Gemini CLI, VS Code, and similar hosts
+- `~/.claude/skills/miv` for Claude Code
+
+MCP cannot share one file. The installer merges only the `miv` entry into each detected client and leaves unrelated servers in place. `memhive mcp config <client>` still prints a snippet for a manual merge. Reload the client after install.
+
+| Local agent | Install target |
+| --- | --- |
+| Cursor | User `~/.cursor/mcp.json` |
+| Codex desktop and Codex CLI | `~/.codex/config.toml` |
+| Gemini CLI and Gemini Code Assist agent mode | `~/.gemini/settings.json` |
+| Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` when that file exists, plus detected Local Claude configs |
+| Claude Code CLI | User `~/.claude.json` |
+| GitHub Copilot in VS Code | User MCP file opened by **MCP: Open User Configuration** |
+| GitHub Copilot CLI | `~/.copilot/mcp-config.json` |
+| Caveman and ultracave | Same host skill roots and MCP config as the host agent |
+
+Shared user MCP configs omit `--workspace`. Pass the current absolute `workspace` or a registered `project_id` on each tool call. For a one-off snippet aimed at a single project, generate `memhive mcp config <client> --workspace <absolute-path>`.
 
 For another local MCP client, set the server name to `miv`, choose **stdio**, set the command to the absolute path to `memhive.exe` or `memhive`, and pass `["mcp", "serve"]` as arguments. The server uses newline-delimited JSON-RPC, supports discovery and older initialization-based MCP versions, and accepts the previous Content-Length framing. [MCP stdio transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)
 
 ## Project selection
 
-For a single-project setup or a desktop agent that starts in a different directory, generate the snippet with `--workspace <absolute-path>`. For a shared client config, leave that argument out and have the agent pass the current absolute `workspace` or a registered `project_id` on each tool call. Without either, MemHive uses the server's working directory and reports unknown projects rather than guessing.
+Without `workspace` or `project_id`, MemHive uses the server's working directory and reports unknown projects rather than guessing.
 
 Ask the agent to run `knowledge_resolve_project` and `knowledge_resume`. The server also accepts previous dotted tool names, including `knowledge.resolve_project` and `knowledge.resume`.
 

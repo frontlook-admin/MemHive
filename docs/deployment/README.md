@@ -21,10 +21,10 @@ memhive setup --root "D:\Knowledge Root" --non-interactive
 
 The knowledge root is user-selected. Paths may contain spaces or Unicode. Administrator rights are not required.
 
-Generate the `miv` entry for your MCP client:
+Setup installs the `miv` skill into `~/.agents/skills/miv` and `~/.claude/skills/miv`, then merges the `miv` MCP server into detected local agents. Re-run with:
 
 ```powershell
-memhive mcp config codex
+memhive install
 ```
 
-See [agent setup](../../integrations/mcp/README.md) for client names, config locations, and project selection. The optional [miv skill](../../integrations/skills/miv/SKILL.md) works alongside Caveman in hosts that support skills.
+`memhive mcp config <client>` still prints a snippet when a manual merge is required. See [agent setup](../../integrations/mcp/README.md) for client names, config locations, and project selection. The optional [miv skill](../../integrations/skills/miv/SKILL.md) works alongside Caveman in hosts that support skills.

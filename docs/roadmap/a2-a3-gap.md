@@ -29,12 +29,12 @@ Sources: `crates/`, `integrations/skills/miv/SKILL.md`, `.ai-local/prompts/plan-
 - Scanned PDF rejection. OCR is excluded.
 - Document proposals, provenance cache under `.memhive/`, CLI `memhive document`.
 - Search labels AuthoritativeKnowledge and UnverifiedExtraction. Incremental index sync.
+- `memhive setup` and `memhive install` copy the `miv` skill to `~/.agents/skills/miv` and `~/.claude/skills/miv`, then merge MCP and optional hooks into detected agents.
 
 ## Still excluded
 
 - OCR and image recognition
 - Semantic embeddings
-- Automatic MCP client rewriting
 
 ## Implementation audit
 
@@ -42,6 +42,6 @@ The supplied A1 and combined plan copies end mid-section. The audit used their a
 
 | Plan | Fixed and checked | Remaining |
 | --- | --- | --- |
-| A1 | Search refreshes the selected project, ranks governing hits before the result limit, and commits index updates in SQLite transactions. Rebuild recovers a corrupted index from Markdown and cached documents. | Full setup and client installation workflow. Automatic capture remains keyword-based. |
+| A1 | Search refreshes the selected project, ranks governing hits before the result limit, and commits index updates in SQLite transactions. Rebuild recovers a corrupted index from Markdown and cached documents. Setup and `memhive install` write the shared skill roots and merge detected client MCP configs. | Automatic capture remains keyword-based. |
 | A2 | Approved decisions update related plans and mark affected verification for review. Workspace fingerprints detect changed inputs and task evidence. Progress, requirement gaps, and handover surface stale verification. | Structured timeline and impact views. Challenge uses deterministic text and relationship checks. |
 | A3 | A bounded byte snapshot supplies both extraction and its hash. Reingesting a changed source replaces its derived entry. Recursive ingest, dry-run, hash comparison, and source status are available from the CLI. XLSX extraction preserves sparse cell locations and formulas. PDF workers enforce a deadline and memory limit on Windows and Linux. | Automatic document-change monitoring and review propagation. Knowledge comparison uses the first candidate for lookup. Some text formats keep whole-file provenance. |

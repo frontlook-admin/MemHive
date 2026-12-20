@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod install;
 mod mcp_config;
 
 #[derive(Parser)]
@@ -37,6 +38,18 @@ enum Commands {
         root: Option<PathBuf>,
         #[arg(long)]
         non_interactive: bool,
+    },
+    Install {
+        #[arg(long, value_enum)]
+        only: Vec<mcp_config::Client>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        mcp: bool,
+        #[arg(long)]
+        skill: bool,
+        #[arg(long)]
+        hooks: bool,
     },
     Register {
         workspace: PathBuf,
@@ -210,6 +223,15 @@ fn run() -> Result<()> {
             root,
             non_interactive,
         } => setup(root.or(cli.root), non_interactive),
+        Commands::Install {
+            only,
+            dry_run,
+            mcp,
+            skill,
+            hooks,
+        } => install::run(&install::request_from_flags(
+            mcp, skill, hooks, dry_run, only,
+        )?),
         Commands::Register { workspace, name } => register(cli.root, workspace, name, cli.json),
         Commands::Projects => projects(cli.root, cli.json),
         Commands::Current => current(cli.root, cli.project, cli.json),
@@ -294,6 +316,7 @@ fn setup(root: Option<PathBuf>, non_interactive: bool) -> Result<()> {
         memhive_search::rebuild(&settings.knowledge_root)?;
     }
     settings.save()?;
+    install::run_from_settings(&settings, false)?;
     println!(
         "{PRODUCT_NAME} configured at {}",
         settings.knowledge_root.display()
@@ -701,23 +724,23 @@ fn git_commit(
 }
 
 fn doctor(root: Option<PathBuf>, json: bool) -> Result<()> {
-    let mut checks = Vec::new();
-    match load_settings(root) {
+    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    match load_settings(root.clone()) {
         Ok(settings) => {
             checks.push((
-                "config",
+                "config".to_string(),
                 true,
                 settings.knowledge_root.display().to_string(),
             ));
             checks.push((
-                "knowledge_root",
+                "knowledge_root".to_string(),
                 settings.knowledge_root.exists(),
                 settings.knowledge_root.display().to_string(),
             ));
             let index_ok = memhive_search::index_path(&settings.knowledge_root).exists()
                 && !memhive_search::is_stale(&settings.knowledge_root).unwrap_or(true);
             checks.push((
-                "index",
+                "index".to_string(),
                 index_ok,
                 if index_ok {
                     "disposable SQLite index".to_string()
@@ -731,17 +754,19 @@ fn doctor(root: Option<PathBuf>, json: bool) -> Result<()> {
                 .execute(&git)
                 .map(|result| result.exit_code == 0)
                 .unwrap_or(false);
-            checks.push(("git", git_ok, "git executable".to_string()));
+            checks.push(("git".to_string(), git_ok, "git executable".to_string()));
             checks.push((
-                "fastsh",
+                "fastsh".to_string(),
                 find_fastsh().is_some(),
                 find_fastsh()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "native fallback".to_string()),
             ));
         }
-        Err(err) => checks.push(("config", false, err.to_string())),
+        Err(err) => checks.push(("config".to_string(), false, err.to_string())),
     }
+    let settings = load_settings(root).ok();
+    checks.extend(install::doctor_checks(settings.as_ref()));
     let failed = checks.iter().any(|(_, ok, _)| !ok);
     if json {
         let payload: Vec<_> = checks
@@ -1118,6 +1143,7 @@ fn print_json_or_debug<T: serde::Serialize + std::fmt::Debug>(value: &T, json: b
 }
 
 fn uninstall() -> Result<()> {
+    install::uninstall_integrations()?;
     let config = memhive_config::config_file()?;
     if config.exists() {
         std::fs::remove_file(&config)?;
