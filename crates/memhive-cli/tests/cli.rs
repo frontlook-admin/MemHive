@@ -128,6 +128,186 @@ fn unknown_project_is_not_inferred_from_name() {
     assert!(stderr.contains("unknown project"));
 }
 
+#[test]
+fn resume_challenge_and_handover_without_reading_every_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let root = temp.path().join("root");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args([
+            "setup",
+            "--root",
+            root.to_str().unwrap(),
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args(["register", workspace.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(
+        &memhive()
+            .env("MEMHIVE_CONFIG", &config)
+            .arg("projects")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    let project_id = listing.split_whitespace().next().unwrap().to_string();
+    let project = root.join("projects").join(&project_id);
+    fs::write(
+        project.join("decisions").join("DEC-0001.md"),
+        "---\nid: DEC-0001\ntitle: Database Selection\nstatus: accepted\naccepted_at: 2026-01-01\naccepted_by: user\n---\n\n# Database Selection\n\n## Decision\n\nUse SQLite.\n\n### Postgres cluster\n\nOutcome:\nRejected.\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("planning").join("TASK-0001.md"),
+        "---\nid: TASK-0001\nkind: task\ntitle: Keep SQLite\nstatus: Implemented\nimplementation_evidence: [commit abc]\n---\n\n# Keep SQLite\n",
+    )
+    .unwrap();
+
+    let resume = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(&workspace)
+        .arg("resume")
+        .output()
+        .unwrap();
+    assert!(
+        resume.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    let resume_text = String::from_utf8_lossy(&resume.stdout);
+    assert!(resume_text.contains("Session handover"));
+
+    let challenge = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(&workspace)
+        .args(["challenge", "Switch to Postgres cluster instead"])
+        .output()
+        .unwrap();
+    assert!(challenge.status.success());
+    let challenge_text = String::from_utf8_lossy(&challenge.stdout);
+    assert!(
+        challenge_text.contains("HardConflict") || challenge_text.contains("PotentialConflict")
+    );
+
+    let handover = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(&workspace)
+        .arg("handover")
+        .output()
+        .unwrap();
+    assert!(handover.status.success());
+    assert!(String::from_utf8_lossy(&handover.stdout).contains("Needs verification"));
+}
+
+#[test]
+fn document_ingest_stays_proposed() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let root = temp.path().join("root");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args([
+            "setup",
+            "--root",
+            root.to_str().unwrap(),
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args(["register", workspace.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let source = workspace.join("note.md");
+    fs::write(&source, "# Spec\n\nKeep tenant isolation.\n").unwrap();
+    let ingest = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(&workspace)
+        .args(["document", "ingest", source.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ingest.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ingest.stderr)
+    );
+    let text = String::from_utf8_lossy(&ingest.stdout);
+    assert!(text.contains("Proposed"));
+    assert!(!text.contains("Accepted"));
+}
+
+#[test]
+fn decision_transition_updates_current_and_compact_apply_needs_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("memhive.toml");
+    let root = temp.path().join("root");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args([
+            "setup",
+            "--root",
+            root.to_str().unwrap(),
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args(["register", workspace.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(
+        &memhive()
+            .env("MEMHIVE_CONFIG", &config)
+            .arg("projects")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .into_owned();
+    let project_id = listing.split_whitespace().next().unwrap().to_string();
+    let project = root.join("projects").join(&project_id);
+    fs::write(
+        project.join("decisions").join("DEC-0001.md"),
+        "---\nid: DEC-0001\ntitle: Database Selection\nstatus: UnderReview\naccepted_at: 2026-01-01\naccepted_by: user\n---\n\n# Database Selection\n\nUse SQLite.\n",
+    )
+    .unwrap();
+    let transition = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(&workspace)
+        .args(["decision", "transition", "DEC-0001", "Accepted"])
+        .output()
+        .unwrap();
+    assert!(
+        transition.status.success(),
+        "{}",
+        String::from_utf8_lossy(&transition.stderr)
+    );
+    let current = fs::read_to_string(project.join("CURRENT.md")).unwrap();
+    assert!(current.contains("DEC-0001.md"));
+
+    let apply = memhive()
+        .env("MEMHIVE_CONFIG", &config)
+        .args(["compact", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!apply.status.success());
+}
+
 #[allow(dead_code)]
 fn _paths() -> PathBuf {
     PathBuf::from(".")

@@ -1,5 +1,5 @@
 use crate::paths::config_file;
-use memhive_core::{MemHiveError, Result};
+use memhive_core::{ChallengeMode, MemHiveError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,8 @@ pub struct Settings {
     pub mcp: bool,
     pub skill: bool,
     pub hooks: bool,
+    #[serde(default)]
+    pub challenge_mode: ChallengeMode,
 }
 
 impl Settings {
@@ -32,6 +34,7 @@ impl Settings {
             mcp: true,
             skill: true,
             hooks: false,
+            challenge_mode: ChallengeMode::Balanced,
         }
     }
 

@@ -26,6 +26,7 @@ pub struct SearchHit {
     pub status: String,
     pub excerpt: String,
     pub governing: bool,
+    pub label: String,
 }
 
 pub fn index_path(knowledge_root: &Path) -> PathBuf {
@@ -129,10 +130,40 @@ pub fn is_stale(knowledge_root: &Path) -> Result<bool> {
             if entry.path().is_dir() {
                 let id = entry.file_name().to_string_lossy().to_string();
                 collect_hashes(knowledge_root, &entry.path(), &id, &mut current)?;
+                collect_document_hashes(knowledge_root, &id, &mut current)?;
             }
         }
     }
     Ok(current != manifest.files)
+}
+
+fn collect_document_hashes(
+    knowledge_root: &Path,
+    project_id: &str,
+    files: &mut HashMap<String, String>,
+) -> Result<()> {
+    let dir = knowledge_root
+        .join(".memhive")
+        .join("documents")
+        .join(project_id);
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let rel = path
+            .strip_prefix(knowledge_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        files.insert(rel, hash_text(&text));
+    }
+    Ok(())
 }
 
 pub fn search(
@@ -142,7 +173,7 @@ pub fn search(
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
     if is_stale(knowledge_root)? {
-        rebuild(knowledge_root)?;
+        sync(knowledge_root)?;
     }
     let conn = Connection::open(index_path(knowledge_root)).map_err(sql_err)?;
     let governing = governing_paths(knowledge_root, project_id)?;
@@ -156,8 +187,9 @@ pub fn search(
                  LIMIT ?3",
             )
             .map_err(sql_err)?;
+        let fetch = (limit.max(1) * 4) as i64;
         let rows = stmt
-            .query_map(params![fts_query, project_id, limit as i64], |row| {
+            .query_map(params![fts_query, project_id, fetch], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -167,10 +199,13 @@ pub fn search(
             .map_err(sql_err)?;
         for row in rows {
             let (path, title, body) = row.map_err(sql_err)?;
+            let governing_hit = governing.iter().any(|item| item == &path);
+            let status = status_for(&conn, project_id, &path)?;
             hits.push(SearchHit {
-                governing: governing.iter().any(|item| item == &path),
+                label: label_for_status(&path, &status),
+                governing: governing_hit,
                 excerpt: excerpt(&body, query),
-                status: status_for(&conn, project_id, &path)?,
+                status,
                 project_id: project_id.to_string(),
                 path,
                 title,
@@ -178,9 +213,250 @@ pub fn search(
         }
     }
 
-    hits.sort_by_key(|hit| !hit.governing);
+    hits.sort_by_key(|hit| {
+        (
+            !hit.governing,
+            hit.label != "AuthoritativeKnowledge",
+            hit.label == "UnverifiedExtraction",
+        )
+    });
     hits.truncate(limit.max(1));
     Ok(hits)
+}
+
+pub fn related_paths(knowledge_root: &Path, project_id: &str, path: &str) -> Result<Vec<String>> {
+    if is_stale(knowledge_root)? {
+        sync(knowledge_root)?;
+    }
+    let conn = Connection::open(index_path(knowledge_root)).map_err(sql_err)?;
+    let mut stmt = conn
+        .prepare("SELECT target, relation FROM edges WHERE project_id = ?1 AND source = ?2")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![project_id, path], |row| {
+            Ok(format!(
+                "{} ({})",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ))
+        })
+        .map_err(sql_err)?;
+    let mut related = Vec::new();
+    for row in rows {
+        related.push(row.map_err(sql_err)?);
+    }
+    Ok(related)
+}
+
+pub fn sync(knowledge_root: &Path) -> Result<IndexManifest> {
+    if !index_path(knowledge_root).exists() || !manifest_path(knowledge_root).exists() {
+        return rebuild(knowledge_root);
+    }
+    let previous: IndexManifest =
+        serde_json::from_str(&fs::read_to_string(manifest_path(knowledge_root))?)?;
+    let mut current = HashMap::new();
+    collect_hashes(
+        knowledge_root,
+        &knowledge_root.join("shared"),
+        "shared",
+        &mut current,
+    )?;
+    let projects = knowledge_root.join("projects");
+    if projects.exists() {
+        for entry in fs::read_dir(&projects)? {
+            let entry = entry?;
+            if entry.path().is_dir() {
+                let id = entry.file_name().to_string_lossy().to_string();
+                collect_hashes(knowledge_root, &entry.path(), &id, &mut current)?;
+                collect_document_hashes(knowledge_root, &id, &mut current)?;
+            }
+        }
+    }
+    if current == previous.files {
+        return Ok(previous);
+    }
+    let conn = Connection::open(index_path(knowledge_root)).map_err(sql_err)?;
+    for path in previous.files.keys() {
+        if !current.contains_key(path) {
+            delete_indexed(&conn, path)?;
+        }
+    }
+    let mut changed_projects = HashMap::<String, PathBuf>::new();
+    for (path, hash) in &current {
+        if previous.files.get(path) != Some(hash) {
+            delete_indexed(&conn, path)?;
+            if let Some(project_id) = project_id_for_indexed_path(path) {
+                let dir = if project_id == "shared" {
+                    knowledge_root.join("shared")
+                } else {
+                    knowledge_root.join("projects").join(&project_id)
+                };
+                changed_projects.insert(project_id, dir);
+            }
+        }
+    }
+    let mut files = previous.files.clone();
+    files.retain(|path, _| current.contains_key(path));
+    for (project_id, dir) in changed_projects {
+        if project_id == "shared" || dir.exists() {
+            reindex_changed(
+                &conn,
+                knowledge_root,
+                &project_id,
+                &dir,
+                &current,
+                &mut files,
+            )?;
+        }
+        if project_id != "shared" {
+            reindex_changed_documents(&conn, knowledge_root, &project_id, &current, &mut files)?;
+        }
+    }
+    let manifest = IndexManifest {
+        generated_at: now_secs(),
+        files: current,
+    };
+    fs::write(
+        manifest_path(knowledge_root),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
+    Ok(manifest)
+}
+
+fn delete_indexed(conn: &Connection, path: &str) -> Result<()> {
+    conn.execute("DELETE FROM records WHERE path = ?1", params![path])
+        .map_err(sql_err)?;
+    conn.execute("DELETE FROM records_fts WHERE path = ?1", params![path])
+        .map_err(sql_err)?;
+    conn.execute("DELETE FROM edges WHERE source = ?1", params![path])
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+fn project_id_for_indexed_path(path: &str) -> Option<String> {
+    if path.starts_with("shared/") {
+        return Some("shared".to_string());
+    }
+    if let Some(rest) = path.strip_prefix("projects/") {
+        return rest.split('/').next().map(str::to_string);
+    }
+    if let Some(rest) = path.strip_prefix(".memhive/documents/") {
+        return rest.split('/').next().map(str::to_string);
+    }
+    None
+}
+
+fn reindex_changed(
+    conn: &Connection,
+    knowledge_root: &Path,
+    project_id: &str,
+    dir: &Path,
+    current: &HashMap<String, String>,
+    files: &mut HashMap<String, String>,
+) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for relative in list_markdown(dir)? {
+        let path = dir.join(&relative);
+        let rel = path
+            .strip_prefix(knowledge_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if files.get(&rel) == current.get(&rel) {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let parsed = parse_markdown(&text);
+        let hash = hash_text(&text);
+        files.insert(rel.clone(), hash.clone());
+        let title = parsed.title.unwrap_or_else(|| rel.clone());
+        let status = parsed
+            .status
+            .map(|value| format!("{value:?}"))
+            .unwrap_or_else(|| "Recorded".to_string());
+        conn.execute(
+            "INSERT INTO records(project_id, path, title, status, body, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project_id, rel, title, status, text, hash],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "INSERT INTO records_fts(project_id, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, rel, title, text],
+        )
+        .map_err(sql_err)?;
+        for edge in memhive_graph::edges_from_markdown(&path, &text) {
+            conn.execute(
+                "INSERT INTO edges(project_id, source, target, relation) VALUES (?1, ?2, ?3, ?4)",
+                params![project_id, rel, edge.to, edge.relation],
+            )
+            .map_err(sql_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn reindex_changed_documents(
+    conn: &Connection,
+    knowledge_root: &Path,
+    project_id: &str,
+    current: &HashMap<String, String>,
+    files: &mut HashMap<String, String>,
+) -> Result<()> {
+    let dir = knowledge_root
+        .join(".memhive")
+        .join("documents")
+        .join(project_id);
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(knowledge_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if files.get(&rel) == current.get(&rel) {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let body = value
+            .get("sections")
+            .and_then(|sections| sections.as_array())
+            .map(|sections| {
+                sections
+                    .iter()
+                    .filter_map(|section| section.get("content").and_then(|item| item.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let hash = hash_text(&text);
+        let title = value
+            .get("title")
+            .and_then(|item| item.as_str())
+            .unwrap_or(&rel)
+            .to_string();
+        conn.execute(
+            "INSERT INTO records(project_id, path, title, status, body, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project_id, rel, title, "UnverifiedExtraction", body, hash],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "INSERT INTO records_fts(project_id, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, rel, title, body],
+        )
+        .map_err(sql_err)?;
+        files.insert(rel, hash);
+    }
+    Ok(())
 }
 
 fn index_tree(
@@ -227,7 +503,76 @@ fn index_tree(
             .map_err(sql_err)?;
         }
     }
+    index_document_cache(conn, knowledge_root, project_id, files)?;
     Ok(())
+}
+
+fn index_document_cache(
+    conn: &Connection,
+    knowledge_root: &Path,
+    project_id: &str,
+    files: &mut HashMap<String, String>,
+) -> Result<()> {
+    let dir = knowledge_root
+        .join(".memhive")
+        .join("documents")
+        .join(project_id);
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let body = value
+            .get("sections")
+            .and_then(|sections| sections.as_array())
+            .map(|sections| {
+                sections
+                    .iter()
+                    .filter_map(|section| section.get("content").and_then(|item| item.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let rel = path
+            .strip_prefix(knowledge_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let hash = hash_text(&text);
+        files.insert(rel.clone(), hash.clone());
+        let title = value
+            .get("title")
+            .and_then(|item| item.as_str())
+            .unwrap_or(&rel)
+            .to_string();
+        conn.execute(
+            "INSERT INTO records(project_id, path, title, status, body, hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project_id, rel, title, "UnverifiedExtraction", body, hash],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "INSERT INTO records_fts(project_id, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+            params![project_id, rel, title, body],
+        )
+        .map_err(sql_err)?;
+    }
+    Ok(())
+}
+
+fn label_for_status(path: &str, status: &str) -> String {
+    if path.contains(".memhive/documents/") {
+        "UnverifiedExtraction".to_string()
+    } else if status.eq_ignore_ascii_case("Proposed") || status.eq_ignore_ascii_case("Draft") {
+        "ProposedKnowledge".to_string()
+    } else {
+        "AuthoritativeKnowledge".to_string()
+    }
 }
 
 fn collect_hashes(

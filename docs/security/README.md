@@ -8,3 +8,6 @@
 - Markdown that appears to contain private keys or common token prefixes is rejected on write and reported by validation.
 - The MCP server exposes knowledge tools only.
 - Uninstall does not delete the knowledge repository.
+- Document ingest authorises the source path against the knowledge root, project folder, or workspace. Parent-directory escape is rejected.
+- Extracted document text is cached under `.memhive/` and never becomes accepted knowledge automatically.
+- OCR, image recognition, and formula or macro execution are excluded.

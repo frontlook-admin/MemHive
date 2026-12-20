@@ -6,7 +6,7 @@ mod status;
 
 pub use error::{MemHiveError, Result};
 pub use identity::ProjectId;
-pub use status::RecordStatus;
+pub use status::{ChallengeMode, DecisionStatus, RecordStatus, TaskStatus};
 
 /// Product and interface names. Do not rename these independently.
 pub const PRODUCT_NAME: &str = "MemHive";

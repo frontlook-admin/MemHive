@@ -49,6 +49,10 @@ enum Commands {
     Compact {
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        review: bool,
     },
     Validate {
         #[arg(long)]
@@ -72,6 +76,61 @@ enum Commands {
         command: HooksCommand,
     },
     Uninstall,
+    Resume,
+    Why {
+        query: String,
+    },
+    Challenge {
+        proposal: String,
+        #[arg(long)]
+        authorised_revision: bool,
+    },
+    Progress,
+    Handover,
+    Document {
+        #[command(subcommand)]
+        command: DocumentCommand,
+    },
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    Lessons {
+        query: Option<String>,
+    },
+    Preferences,
+}
+
+#[derive(Subcommand)]
+enum DecisionCommand {
+    Transition {
+        id: String,
+        status: String,
+    },
+    Successor {
+        previous: String,
+        successor: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    Transition { id: String, status: String },
+}
+
+#[derive(Subcommand)]
+enum DocumentCommand {
+    Ingest { path: PathBuf },
+    Inspect { path: PathBuf },
+    Analyse { path: PathBuf },
+    Compare { left: PathBuf, right: PathBuf },
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -126,7 +185,11 @@ fn run() -> Result<()> {
         Commands::Search { query } => search(cli.root, cli.project, &query, cli.json),
         Commands::Capture { text } => capture(&text, cli.json),
         Commands::Audit => audit(cli.root, cli.json),
-        Commands::Compact { dry_run } => compact(cli.root, dry_run, cli.json),
+        Commands::Compact {
+            dry_run,
+            apply,
+            review,
+        } => compact(cli.root, dry_run, apply, review, cli.json),
         Commands::Validate { all } => validate(cli.root, cli.project, all, cli.json),
         Commands::Index {
             command: IndexCommand::Rebuild,
@@ -145,6 +208,25 @@ fn run() -> Result<()> {
             command: HooksCommand::Handle { event, text },
         } => hooks_handle(&event, text, cli.json),
         Commands::Uninstall => uninstall(),
+        Commands::Resume => resume(cli.root, cli.project, cli.json),
+        Commands::Why { query } => why(cli.root, cli.project, &query, cli.json),
+        Commands::Challenge {
+            proposal,
+            authorised_revision,
+        } => challenge(
+            cli.root,
+            cli.project,
+            &proposal,
+            authorised_revision,
+            cli.json,
+        ),
+        Commands::Progress => progress(cli.root, cli.project, cli.json),
+        Commands::Handover => handover(cli.root, cli.project, cli.json),
+        Commands::Document { command } => document(cli.root, cli.project, command, cli.json),
+        Commands::Decision { command } => decision(cli.root, cli.project, command, cli.json),
+        Commands::Task { command } => task(cli.root, cli.project, command, cli.json),
+        Commands::Lessons { query } => lessons(cli.root, cli.project, query, cli.json),
+        Commands::Preferences => preferences(cli.root, cli.json),
     }
 }
 
@@ -301,6 +383,29 @@ fn current(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result
 
 fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: bool) -> Result<()> {
     let (settings, record) = resolve_project(root, project)?;
+    let lowered = query.to_ascii_lowercase();
+    if lowered.contains("why")
+        || lowered.contains("decision")
+        || lowered.contains("progress")
+        || lowered.contains("handover")
+        || lowered.contains("resume")
+        || lowered.contains("gap")
+        || lowered.contains("requirement")
+        || lowered.contains("challenge")
+    {
+        let text = memhive_planning::retrieve_intent(
+            &settings.knowledge_root,
+            record.id.as_str(),
+            &authorised_join(&settings.knowledge_root, &record.knowledge_path)?,
+            query,
+        )?;
+        if json {
+            println!("{}", serde_json::json!({ "intent": text }));
+        } else {
+            println!("{text}");
+        }
+        return Ok(());
+    }
     let hits = memhive_search::search(&settings.knowledge_root, record.id.as_str(), query, 5)?;
     if hits.is_empty() {
         if let Some(current) =
@@ -324,6 +429,7 @@ fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: boo
                     "title": hit.title,
                     "status": hit.status,
                     "governing": hit.governing,
+                    "label": hit.label,
                     "excerpt": hit.excerpt
                 })
             })
@@ -335,7 +441,7 @@ fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: boo
         );
     } else {
         for hit in hits {
-            println!("{}  {}  {}", hit.path, hit.status, hit.title);
+            println!("{}  {}  {}  {}", hit.label, hit.path, hit.status, hit.title);
             println!("{}", hit.excerpt);
         }
     }
@@ -384,14 +490,32 @@ fn audit(root: Option<PathBuf>, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn compact(root: Option<PathBuf>, dry_run: bool, json: bool) -> Result<()> {
-    if !dry_run {
+fn compact(
+    root: Option<PathBuf>,
+    dry_run: bool,
+    apply: bool,
+    review: bool,
+    json: bool,
+) -> Result<()> {
+    if apply && dry_run {
+        return Err(MemHiveError::msg(
+            "compact cannot use --dry-run and --apply together",
+        ));
+    }
+    if apply && !review {
+        return Err(MemHiveError::Unsupported("compact apply requires --review"));
+    }
+    if !dry_run && !apply {
         return Err(MemHiveError::Unsupported(
             "compact apply requires review; rerun with --dry-run",
         ));
     }
     let settings = load_settings(root)?;
-    let plans = memhive_compactor::plan_compact(&settings.knowledge_root)?;
+    let plans = if apply {
+        memhive_compactor::apply_reviewed(&settings.knowledge_root)?
+    } else {
+        memhive_compactor::plan_compact(&settings.knowledge_root)?
+    };
     if json {
         let payload: Vec<_> = plans
             .iter()
@@ -625,6 +749,281 @@ fn hooks_handle(event: &str, text: Option<String>, json: bool) -> Result<()> {
         if let Some(candidate) = response.candidate {
             println!("{candidate}");
         }
+    }
+    Ok(())
+}
+
+fn project_dir(settings: &Settings, record: &memhive_config::ProjectRecord) -> Result<PathBuf> {
+    authorised_join(&settings.knowledge_root, &record.knowledge_path)
+}
+
+fn resume(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let text = memhive_planning::resume(
+        &settings.knowledge_root,
+        record.id.as_str(),
+        &project_dir(&settings, &record)?,
+    )?;
+    print_text(&text, json, "resume")
+}
+
+fn why(root: Option<PathBuf>, project: Option<String>, query: &str, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let text = memhive_decisions::why(&project_dir(&settings, &record)?, query)?;
+    print_text(&text, json, "why")
+}
+
+fn challenge(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    proposal: &str,
+    authorised_revision: bool,
+    json: bool,
+) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let result = memhive_decisions::challenge(
+        &project_dir(&settings, &record)?,
+        proposal,
+        settings.challenge_mode,
+        authorised_revision,
+    )?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "class": format!("{:?}", result.class),
+                "mode": format!("{:?}", result.mode),
+                "records": result.records,
+                "summary": result.summary,
+                "questions": result.questions
+            })
+        );
+    } else {
+        println!("{:?} {:?}", result.mode, result.class);
+        println!("{}", result.summary);
+        for path in result.records {
+            println!("{}", path.display());
+        }
+        for question in result.questions {
+            println!("question: {question}");
+        }
+    }
+    Ok(())
+}
+
+fn progress(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let report = memhive_planning::progress(&project_dir(&settings, &record)?)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "completed": report.completed,
+                "verified": report.verified,
+                "in_progress": report.in_progress,
+                "remaining": report.remaining,
+                "blocked": report.blocked,
+                "needs_verification": report.needs_verification,
+                "next_action": report.next_action,
+                "weighted_percent": report.weighted_percent,
+                "limitation": report.limitation
+            })
+        );
+    } else {
+        println!("completed: {}", report.completed.join(", "));
+        println!("verified: {}", report.verified.join(", "));
+        println!("in progress: {}", report.in_progress.join(", "));
+        println!("remaining: {}", report.remaining.join(", "));
+        println!("blocked: {}", report.blocked.join(", "));
+        println!(
+            "needs verification: {}",
+            report.needs_verification.join(", ")
+        );
+        if let Some(next) = report.next_action {
+            println!("next action: {next}");
+        }
+        if let Some(percent) = report.weighted_percent {
+            println!("weighted progress: {percent}%");
+        }
+        if let Some(limitation) = report.limitation {
+            println!("limitation: {limitation}");
+        }
+    }
+    Ok(())
+}
+
+fn handover(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let text = memhive_planning::handover(&project_dir(&settings, &record)?)?;
+    print_text(&text, json, "handover")
+}
+
+fn document(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    command: DocumentCommand,
+    json: bool,
+) -> Result<()> {
+    match command {
+        DocumentCommand::Inspect { path } => {
+            let (settings, record) = resolve_project(root, project)?;
+            let extracted = memhive_document::inspect_for_project(
+                &settings.knowledge_root,
+                &project_dir(&settings, &record)?,
+                Some(&record.workspace),
+                &path,
+            )?;
+            print_json_or_debug(&extracted, json)
+        }
+        DocumentCommand::Analyse { path } => {
+            let (settings, record) = resolve_project(root.clone(), project.clone())?;
+            let extracted = memhive_document::inspect_for_project(
+                &settings.knowledge_root,
+                &project_dir(&settings, &record)?,
+                Some(&record.workspace),
+                &path,
+            )?;
+            print_text(
+                &memhive_document::analyse_extracted(&extracted)?,
+                json,
+                "analyse",
+            )
+        }
+        DocumentCommand::Compare { left, right } => {
+            let (settings, record) = resolve_project(root, project)?;
+            let dir = project_dir(&settings, &record)?;
+            memhive_document::inspect_for_project(
+                &settings.knowledge_root,
+                &dir,
+                Some(&record.workspace),
+                &left,
+            )?;
+            memhive_document::inspect_for_project(
+                &settings.knowledge_root,
+                &dir,
+                Some(&record.workspace),
+                &right,
+            )?;
+            print_text(&memhive_document::compare(&left, &right)?, json, "compare")
+        }
+        DocumentCommand::Status => {
+            let (settings, record) = resolve_project(root, project)?;
+            print_text(
+                &memhive_document::status(&settings.knowledge_root, record.id.as_str())?,
+                json,
+                "status",
+            )
+        }
+        DocumentCommand::Ingest { path } => {
+            let (settings, record) = resolve_project(root, project)?;
+            let proposal = memhive_document::ingest(
+                &settings.knowledge_root,
+                record.id.as_str(),
+                &project_dir(&settings, &record)?,
+                Some(&record.workspace),
+                &path,
+            )?;
+            print_json_or_debug(&proposal, json)
+        }
+    }
+}
+
+fn decision(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    command: DecisionCommand,
+    json: bool,
+) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let dir = project_dir(&settings, &record)?;
+    match command {
+        DecisionCommand::Transition { id, status } => {
+            let path = memhive_decisions::find_decision(&dir, &id)?;
+            let to = memhive_core::DecisionStatus::parse(&status)
+                .ok_or_else(|| MemHiveError::msg(format!("unknown decision status: {status}")))?;
+            memhive_decisions::apply_transition(&path, to)?;
+            print_text(&format!("{id} -> {}", to.as_str()), json, "decision")
+        }
+        DecisionCommand::Successor {
+            previous,
+            successor,
+            file,
+        } => {
+            let previous_path = memhive_decisions::find_decision(&dir, &previous)?;
+            let authorised = memhive_document::inspect_for_project(
+                &settings.knowledge_root,
+                &dir,
+                Some(&record.workspace),
+                &file,
+            )?;
+            let body = std::fs::read_to_string(&authorised.source_path)?;
+            let path =
+                memhive_decisions::create_successor(&dir, &previous_path, &successor, &body)?;
+            print_text(&path.display().to_string(), json, "successor")
+        }
+    }
+}
+
+fn task(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    command: TaskCommand,
+    json: bool,
+) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let dir = project_dir(&settings, &record)?;
+    match command {
+        TaskCommand::Transition { id, status } => {
+            let path = memhive_planning::find_task(&dir, &id)?;
+            let to = memhive_core::TaskStatus::parse(&status)
+                .ok_or_else(|| MemHiveError::msg(format!("unknown task status: {status}")))?;
+            memhive_planning::apply_task_transition(&path, to)?;
+            print_text(&format!("{id} -> {}", to.as_str()), json, "task")
+        }
+    }
+}
+
+fn lessons(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    query: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let text = memhive_planning::lessons(
+        &project_dir(&settings, &record)?,
+        query.as_deref().unwrap_or(""),
+    )?;
+    print_text(&text, json, "lessons")
+}
+
+fn preferences(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    print_text(
+        &memhive_planning::preferences(&settings.knowledge_root)?,
+        json,
+        "preferences",
+    )
+}
+
+fn print_text(text: &str, json: bool, key: &str) -> Result<()> {
+    if json {
+        println!("{}", serde_json::json!({ key: text }));
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+fn print_json_or_debug<T: serde::Serialize + std::fmt::Debug>(value: &T, json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        println!("{value:?}");
     }
     Ok(())
 }

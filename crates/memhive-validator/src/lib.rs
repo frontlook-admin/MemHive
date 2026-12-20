@@ -40,6 +40,12 @@ pub fn validate_project(knowledge_root: &Path, project_dir: &Path) -> Result<Vec
                 message: "record is missing a title heading".to_string(),
             });
         }
+        if relative.starts_with("decisions") {
+            issues.extend(validate_decision(&path, &parsed, project_dir));
+        }
+        if relative.starts_with("planning") {
+            issues.extend(validate_task(&path, &parsed));
+        }
         if let Some(title) = parsed.title.as_ref() {
             if !titles.insert(title.clone())
                 && relative.file_name().and_then(|n| n.to_str()) != Some("CURRENT.md")
@@ -111,6 +117,91 @@ fn validate_shared(shared: &Path) -> Result<Vec<ValidationIssue>> {
         }
     }
     Ok(issues)
+}
+
+fn validate_decision(
+    path: &Path,
+    parsed: &memhive_parser::ParsedRecord,
+    project_dir: &Path,
+) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if parsed.front_matter.is_none() {
+        return issues;
+    }
+    if parsed.id.is_none() {
+        issues.push(ValidationIssue {
+            path: path.to_path_buf(),
+            message: "decision front matter is missing id".to_string(),
+        });
+    }
+    if parsed.decision_status.is_none() {
+        issues.push(ValidationIssue {
+            path: path.to_path_buf(),
+            message: "decision front matter is missing a valid status".to_string(),
+        });
+    }
+    if parsed.decision_status == Some(memhive_core::DecisionStatus::Accepted) {
+        let accepted_by = parsed
+            .front_matter
+            .as_ref()
+            .and_then(|matter| matter.get("accepted_by"));
+        let accepted_at = parsed
+            .front_matter
+            .as_ref()
+            .and_then(|matter| matter.get("accepted_at"));
+        if accepted_by.is_none() || accepted_at.is_none() {
+            issues.push(ValidationIssue {
+                path: path.to_path_buf(),
+                message: "accepted decision is missing accepted_by or accepted_at".to_string(),
+            });
+        }
+    }
+    if let Some(matter) = parsed.front_matter.as_ref() {
+        for predecessor in matter.list("supersedes") {
+            let candidate = project_dir
+                .join("decisions")
+                .join(format!("{predecessor}.md"));
+            if !candidate.exists() && !project_dir.join("decisions").join(&predecessor).exists() {
+                issues.push(ValidationIssue {
+                    path: path.to_path_buf(),
+                    message: format!("supersedes target is missing: {predecessor}"),
+                });
+            }
+        }
+    }
+    issues
+}
+
+fn validate_task(path: &Path, parsed: &memhive_parser::ParsedRecord) -> Vec<ValidationIssue> {
+    let mut issues = Vec::new();
+    if parsed.front_matter.is_none() {
+        return issues;
+    }
+    if parsed.task_status.is_none()
+        && parsed
+            .id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("TASK-"))
+    {
+        issues.push(ValidationIssue {
+            path: path.to_path_buf(),
+            message: "task front matter is missing a valid status".to_string(),
+        });
+    }
+    if parsed.task_status == Some(memhive_core::TaskStatus::Verified) {
+        let evidence = parsed
+            .front_matter
+            .as_ref()
+            .map(|matter| matter.list("verification_evidence"))
+            .unwrap_or_default();
+        if evidence.is_empty() {
+            issues.push(ValidationIssue {
+                path: path.to_path_buf(),
+                message: "verified task is missing verification evidence".to_string(),
+            });
+        }
+    }
+    issues
 }
 
 fn leaves_project(joined: &Path, project_dir: &Path, projects_root: &Path) -> bool {

@@ -56,6 +56,7 @@ memhive search <query>
 memhive capture <text>
 memhive audit
 memhive compact --dry-run
+memhive compact --apply --review
 memhive validate --all
 memhive index rebuild
 memhive git status
@@ -64,15 +65,30 @@ memhive doctor
 memhive mcp serve
 memhive hooks handle --event SessionStart
 memhive uninstall
+memhive resume
+memhive why <query>
+memhive challenge <proposal>
+memhive progress
+memhive handover
+memhive document ingest <path>
+memhive document inspect <path>
+memhive document analyse <path>
+memhive document compare <left> <right>
+memhive document status
+memhive decision transition <id> <status>
+memhive decision successor <previous> <successor> --file <path>
+memhive task transition <id> <status>
+memhive lessons [query]
+memhive preferences
 ```
 
-`memhive compact` without `--dry-run` returns an explicit error. Reviewed apply is not implemented yet.
+`memhive compact` without `--dry-run` or `--apply --review` returns an explicit error.
 
 `memhive uninstall` removes machine configuration only. It does not delete the knowledge root.
 
 ## Authority
 
-Markdown is the source of truth. SQLite indexes, graphs, and search results are disposable. Retrieval ranking does not grant acceptance. Capture creates proposals or drafts, never accepted decisions.
+Markdown is the source of truth. SQLite indexes, graphs, extraction caches, and search results are disposable. Retrieval ranking does not grant acceptance. Capture, challenge, and document ingest create proposals or drafts, never accepted decisions.
 
 ## Documentation
 

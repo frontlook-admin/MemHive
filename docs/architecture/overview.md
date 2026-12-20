@@ -7,14 +7,18 @@ memhive-cli
   -> memhive-config, memhive-storage, memhive-parser, memhive-validator
   -> memhive-search, memhive-capture, memhive-compactor
   -> memhive-git, memhive-executor, memhive-mcp, memhive-hooks, memhive-core
+  -> memhive-decisions, memhive-planning, memhive-document
 
-memhive-mcp -> memhive-config, memhive-search, memhive-validator, memhive-core
+memhive-mcp -> memhive-config, memhive-search, memhive-validator, memhive-decisions, memhive-planning, memhive-document, memhive-core
 memhive-git -> memhive-executor, memhive-core
-memhive-search -> memhive-parser, memhive-storage, memhive-core
+memhive-search -> memhive-parser, memhive-storage, memhive-graph, memhive-core
 memhive-validator -> memhive-parser, memhive-storage, memhive-core
-memhive-hooks -> memhive-capture, memhive-core
+memhive-hooks -> memhive-capture, memhive-config, memhive-planning, memhive-decisions, memhive-storage, memhive-core
 memhive-compactor -> memhive-storage, memhive-core
 memhive-graph -> memhive-parser, memhive-core
+memhive-decisions -> memhive-parser, memhive-storage, memhive-core
+memhive-planning -> memhive-decisions, memhive-search, memhive-parser, memhive-storage, memhive-core
+memhive-document -> memhive-decisions, memhive-search, memhive-storage, memhive-core
 memhive-config, memhive-storage, memhive-parser, memhive-executor, memhive-capture -> memhive-core
 ```
 
@@ -54,7 +58,7 @@ Approved external commands go through `CommandExecutor`. `FastshExecutor` calls 
 
 ## MCP boundary
 
-The MCP server is named `miv`. It speaks stdio JSON-RPC and exposes knowledge tools only. It does not wrap or call the fastsh MCP server, and it does not expose unrestricted shell execution.
+The MCP server is named `miv`. It speaks stdio JSON-RPC and exposes knowledge tools only. It does not wrap or call the fastsh MCP server, and it does not expose unrestricted shell execution. Compact tools include `knowledge.resume`, `knowledge.why`, `knowledge.challenge`, `knowledge.progress`, `knowledge.handover`, and `knowledge.document_ingest`.
 
 ## Knowledge authority
 

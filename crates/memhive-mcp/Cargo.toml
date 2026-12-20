@@ -9,6 +9,9 @@ rust-version.workspace = true
 [dependencies]
 memhive-config = { workspace = true }
 memhive-core = { workspace = true }
+memhive-decisions = { workspace = true }
+memhive-document = { workspace = true }
+memhive-planning = { workspace = true }
 memhive-search = { workspace = true }
 memhive-storage = { workspace = true }
 memhive-validator = { workspace = true }

@@ -16,6 +16,9 @@ memhive-capture = { workspace = true }
 memhive-compactor = { workspace = true }
 memhive-config = { workspace = true }
 memhive-core = { workspace = true }
+memhive-decisions = { workspace = true }
+memhive-document = { workspace = true }
+memhive-planning = { workspace = true }
 memhive-executor = { workspace = true }
 memhive-git = { workspace = true }
 memhive-hooks = { workspace = true }
@@ -23,6 +26,7 @@ memhive-mcp = { workspace = true }
 memhive-search = { workspace = true }
 memhive-storage = { workspace = true }
 memhive-validator = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

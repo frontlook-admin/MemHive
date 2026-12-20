@@ -55,6 +55,26 @@ pub fn audit(root: &Path) -> Result<AuditReport> {
     })
 }
 
+/// Apply a reviewed deterministic compaction. Callers must pass explicit review.
+pub fn apply_reviewed(root: &Path) -> Result<Vec<CompactPlan>> {
+    let plans = plan_compact(root)?;
+    let mut applied = Vec::new();
+    for plan in plans {
+        if plan.path.file_name().and_then(|name| name.to_str()) == Some("CURRENT.md") {
+            continue;
+        }
+        let original = fs::read_to_string(root.join(&plan.path))?;
+        if memhive_parser::parse_markdown(&original).status
+            == Some(memhive_core::RecordStatus::Accepted)
+        {
+            continue;
+        }
+        memhive_storage::write_markdown(&root.join(&plan.path), &plan.proposed)?;
+        applied.push(plan);
+    }
+    Ok(applied)
+}
+
 /// Deterministic dry-run plan. Does not write files.
 pub fn plan_compact(root: &Path) -> Result<Vec<CompactPlan>> {
     let mut plans = Vec::new();

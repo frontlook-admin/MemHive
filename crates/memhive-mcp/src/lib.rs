@@ -110,6 +110,116 @@ fn tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
+        tool(
+            "knowledge.resume",
+            "Resume the active project from CURRENT.md and a derived handover",
+            json!({
+                "type": "object",
+                "properties": { "project_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "knowledge.why",
+            "Explain a decision from authoritative Markdown",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "knowledge.challenge",
+            "Challenge a proposal against accepted decisions",
+            json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" },
+                    "authorised_revision": { "type": "boolean" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["proposal"]
+            }),
+        ),
+        tool(
+            "knowledge.progress",
+            "Report progress from authoritative task states",
+            json!({
+                "type": "object",
+                "properties": { "project_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "knowledge.handover",
+            "Derive a compact session handover from existing records",
+            json!({
+                "type": "object",
+                "properties": { "project_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "knowledge.document_ingest",
+            "Extract a document and return a proposal. Never accepts knowledge.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        ),
+        tool(
+            "knowledge.document_analyse",
+            "Analyse a document and return Proposed candidates with provenance",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        ),
+        tool(
+            "knowledge.lessons",
+            "Retrieve project lessons",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "knowledge.decision_transition",
+            "Apply a validated decision lifecycle transition",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["id", "status"]
+            }),
+        ),
+        tool(
+            "knowledge.task_transition",
+            "Apply a validated task lifecycle transition",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "status": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["id", "status"]
+            }),
+        ),
     ]
 }
 
@@ -129,6 +239,16 @@ fn call_tool(params: Value) -> Result<Value> {
         "knowledge.get_current" => tool_current(&args),
         "knowledge.validate" => tool_validate(&args),
         "knowledge.resolve_project" => tool_resolve(&args),
+        "knowledge.resume" => tool_resume(&args),
+        "knowledge.why" => tool_why(&args),
+        "knowledge.challenge" => tool_challenge(&args),
+        "knowledge.progress" => tool_progress(&args),
+        "knowledge.handover" => tool_handover(&args),
+        "knowledge.document_ingest" => tool_document_ingest(&args),
+        "knowledge.document_analyse" => tool_document_analyse(&args),
+        "knowledge.lessons" => tool_lessons(&args),
+        "knowledge.decision_transition" => tool_decision_transition(&args),
+        "knowledge.task_transition" => tool_task_transition(&args),
         other => Ok(json!({
             "isError": true,
             "content": [{ "type": "text", "text": format!("unknown tool: {other}") }]
@@ -156,6 +276,23 @@ fn tool_search(args: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| MemHiveError::msg("query is required"))?;
     let project = resolve_from_args(&settings, args)?;
+    let lowered = query.to_ascii_lowercase();
+    if lowered.contains("why")
+        || lowered.contains("decision")
+        || lowered.contains("progress")
+        || lowered.contains("handover")
+        || lowered.contains("resume")
+        || lowered.contains("gap")
+        || lowered.contains("requirement")
+        || lowered.contains("challenge")
+    {
+        return Ok(ok_text(memhive_planning::retrieve_intent(
+            &settings.knowledge_root,
+            project.id.as_str(),
+            &project_dir(&settings, &project)?,
+            query,
+        )?));
+    }
     let hits = search(&settings.knowledge_root, project.id.as_str(), query, 5)?;
     if hits.is_empty() {
         return Ok(err_text(
@@ -172,6 +309,7 @@ fn tool_search(args: &Value) -> Result<Value> {
                     "title": hit.title,
                     "status": hit.status,
                     "governing": hit.governing,
+                    "label": hit.label,
                     "excerpt": hit.excerpt
                 })
             })
@@ -212,6 +350,168 @@ fn tool_resolve(args: &Value) -> Result<Value> {
     let settings = Settings::load()?;
     let project = resolve_from_args(&settings, args)?;
     Ok(ok_text(format!("{} {}", project.id, project.name)))
+}
+
+fn project_dir(
+    settings: &Settings,
+    project: &memhive_config::ProjectRecord,
+) -> Result<std::path::PathBuf> {
+    authorised_join(&settings.knowledge_root, &project.knowledge_path)
+}
+
+fn tool_resume(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    Ok(ok_text(memhive_planning::resume(
+        &settings.knowledge_root,
+        project.id.as_str(),
+        &project_dir(&settings, &project)?,
+    )?))
+}
+
+fn tool_why(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("query is required"))?;
+    let project = resolve_from_args(&settings, args)?;
+    Ok(ok_text(memhive_decisions::why(
+        &project_dir(&settings, &project)?,
+        query,
+    )?))
+}
+
+fn tool_challenge(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let proposal = args
+        .get("proposal")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("proposal is required"))?;
+    let authorised = args
+        .get("authorised_revision")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let project = resolve_from_args(&settings, args)?;
+    let result = memhive_decisions::challenge(
+        &project_dir(&settings, &project)?,
+        proposal,
+        settings.challenge_mode,
+        authorised,
+    )?;
+    Ok(ok_text(serde_json::to_string_pretty(&json!({
+        "class": format!("{:?}", result.class),
+        "mode": format!("{:?}", result.mode),
+        "records": result.records,
+        "summary": result.summary,
+        "questions": result.questions
+    }))?))
+}
+
+fn tool_progress(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    let report = memhive_planning::progress(&project_dir(&settings, &project)?)?;
+    Ok(ok_text(serde_json::to_string_pretty(&json!({
+        "completed": report.completed,
+        "verified": report.verified,
+        "in_progress": report.in_progress,
+        "remaining": report.remaining,
+        "blocked": report.blocked,
+        "needs_verification": report.needs_verification,
+        "next_action": report.next_action,
+        "weighted_percent": report.weighted_percent,
+        "limitation": report.limitation
+    }))?))
+}
+
+fn tool_handover(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    Ok(ok_text(memhive_planning::handover(&project_dir(
+        &settings, &project,
+    )?)?))
+}
+
+fn tool_document_ingest(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("path is required"))?;
+    let project = resolve_from_args(&settings, args)?;
+    let proposal = memhive_document::ingest(
+        &settings.knowledge_root,
+        project.id.as_str(),
+        &project_dir(&settings, &project)?,
+        Some(&project.workspace),
+        std::path::Path::new(path),
+    )?;
+    Ok(ok_text(serde_json::to_string_pretty(&proposal)?))
+}
+
+fn tool_document_analyse(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("path is required"))?;
+    let project = resolve_from_args(&settings, args)?;
+    let extracted = memhive_document::inspect_for_project(
+        &settings.knowledge_root,
+        &project_dir(&settings, &project)?,
+        Some(&project.workspace),
+        std::path::Path::new(path),
+    )?;
+    Ok(ok_text(memhive_document::analyse_extracted(&extracted)?))
+}
+
+fn tool_lessons(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    Ok(ok_text(memhive_planning::lessons(
+        &project_dir(&settings, &project)?,
+        query,
+    )?))
+}
+
+fn tool_decision_transition(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("id is required"))?;
+    let status = args
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("status is required"))?;
+    let to = memhive_core::DecisionStatus::parse(status)
+        .ok_or_else(|| MemHiveError::msg(format!("unknown decision status: {status}")))?;
+    let dir = project_dir(&settings, &project)?;
+    let path = memhive_decisions::find_decision(&dir, id)?;
+    memhive_decisions::apply_transition(&path, to)?;
+    Ok(ok_text(format!("{id} -> {}", to.as_str())))
+}
+
+fn tool_task_transition(args: &Value) -> Result<Value> {
+    let settings = Settings::load()?;
+    let project = resolve_from_args(&settings, args)?;
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("id is required"))?;
+    let status = args
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MemHiveError::msg("status is required"))?;
+    let to = memhive_core::TaskStatus::parse(status)
+        .ok_or_else(|| MemHiveError::msg(format!("unknown task status: {status}")))?;
+    let dir = project_dir(&settings, &project)?;
+    let path = memhive_planning::find_task(&dir, id)?;
+    memhive_planning::apply_task_transition(&path, to)?;
+    Ok(ok_text(format!("{id} -> {}", to.as_str())))
 }
 
 fn resolve_from_args(settings: &Settings, args: &Value) -> Result<memhive_config::ProjectRecord> {

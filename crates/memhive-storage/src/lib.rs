@@ -27,10 +27,16 @@ pub fn initialise_root(root: &Path) -> Result<()> {
         "shared/standards",
         "shared/patterns",
         "shared/lessons",
+        "personal",
+        ".memhive/documents",
     ] {
         fs::create_dir_all(root.join(relative))?;
     }
     write_if_missing(&root.join(".gitignore"), ROOT_GITIGNORE)?;
+    write_if_missing(
+        &root.join("personal").join("preferences.md"),
+        "# Personal preferences\n\nThese preferences never override project requirements.\n",
+    )?;
     Ok(())
 }
 
