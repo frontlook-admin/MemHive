@@ -3,7 +3,7 @@ use memhive_config::{default_registry_path, ProjectRegistry, ResolveQuery, Setti
 use memhive_core::{MemHiveError, Result, CLI_NAME, PRODUCT_NAME};
 use memhive_executor::{find_fastsh, preferred_executor, CommandRequest};
 use memhive_git::{knowledge_commit_candidates, GitRepo, GitWorkflow};
-use memhive_storage::{initialise_project, initialise_root};
+use memhive_storage::{authorised_join, initialise_project, initialise_root};
 use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -149,20 +149,24 @@ fn run() -> Result<()> {
 }
 
 fn setup(root: Option<PathBuf>, non_interactive: bool) -> Result<()> {
-    let mut settings = if non_interactive {
-        let root =
-            root.ok_or_else(|| MemHiveError::msg("non-interactive setup requires --root"))?;
-        Settings::new(root)
-    } else {
-        interactive_settings(root)?
-    };
-    if let Ok(existing) = Settings::load() {
-        if existing.knowledge_root != settings.knowledge_root
-            && settings.knowledge_root.as_os_str().is_empty()
-        {
-            settings.knowledge_root = existing.knowledge_root;
+    let existing = Settings::load().ok();
+    let settings = if non_interactive {
+        match (root, existing.clone()) {
+            (Some(root), Some(mut current)) => {
+                current.knowledge_root = root;
+                current
+            }
+            (Some(root), None) => Settings::new(root),
+            (None, Some(current)) => current,
+            (None, None) => {
+                return Err(MemHiveError::msg(
+                    "non-interactive setup requires --root on first run",
+                ))
+            }
         }
-    }
+    } else {
+        interactive_settings(root, existing.clone())?
+    };
     initialise_root(&settings.knowledge_root)?;
     if settings.git_versioning {
         GitRepo::native().init_if_needed(&settings.knowledge_root)?;
@@ -178,22 +182,39 @@ fn setup(root: Option<PathBuf>, non_interactive: bool) -> Result<()> {
     Ok(())
 }
 
-fn interactive_settings(root: Option<PathBuf>) -> Result<Settings> {
-    let default_root = root.unwrap_or_else(|| PathBuf::from("Knowledge"));
+fn interactive_settings(root: Option<PathBuf>, existing: Option<Settings>) -> Result<Settings> {
+    let default_root = root
+        .or_else(|| {
+            existing
+                .as_ref()
+                .map(|settings| settings.knowledge_root.clone())
+        })
+        .unwrap_or_else(|| PathBuf::from("Knowledge"));
     let knowledge_root = PathBuf::from(prompt(
         "Knowledge root directory",
         Some(&default_root.display().to_string()),
     )?);
-    let mut settings = Settings::new(knowledge_root);
-    settings.git_versioning = prompt_bool("Enable Git versioning?", true)?;
-    settings.automatic_capture = prompt_bool("Enable automatic knowledge capture?", false)?;
-    settings.index_sync = prompt_bool("Enable automatic index synchronisation?", true)?;
-    settings.compaction = prompt_bool("Enable knowledge compaction?", false)?;
-    settings.semantic_search = prompt_bool("Enable local semantic search?", false)?;
-    settings.fastsh = prompt_bool("Configure fastsh?", find_fastsh().is_some())?;
-    settings.mcp = prompt_bool("Configure supported MCP clients?", true)?;
-    settings.skill = prompt_bool("Install the miv skill?", true)?;
-    settings.hooks = prompt_bool("Install supported lifecycle hooks?", false)?;
+    let mut settings = existing.unwrap_or_else(|| Settings::new(knowledge_root.clone()));
+    settings.knowledge_root = knowledge_root;
+    settings.git_versioning = prompt_bool("Enable Git versioning?", settings.git_versioning)?;
+    settings.automatic_capture = prompt_bool(
+        "Enable automatic knowledge capture?",
+        settings.automatic_capture,
+    )?;
+    settings.index_sync = prompt_bool(
+        "Enable automatic index synchronisation?",
+        settings.index_sync,
+    )?;
+    settings.compaction = prompt_bool("Enable knowledge compaction?", settings.compaction)?;
+    settings.semantic_search =
+        prompt_bool("Enable local semantic search?", settings.semantic_search)?;
+    settings.fastsh = prompt_bool(
+        "Configure fastsh?",
+        settings.fastsh && find_fastsh().is_some(),
+    )?;
+    settings.mcp = prompt_bool("Configure supported MCP clients?", settings.mcp)?;
+    settings.skill = prompt_bool("Install the miv skill?", settings.skill)?;
+    settings.hooks = prompt_bool("Install supported lifecycle hooks?", settings.hooks)?;
     Ok(settings)
 }
 
@@ -222,8 +243,8 @@ fn register(
     let registry_path = default_registry_path(&settings.knowledge_root);
     let mut registry = ProjectRegistry::load(&registry_path)?;
     let record = registry.register(display.clone(), workspace, identity)?;
-    initialise_project(&settings.knowledge_root, &record.knowledge_path, &display)?;
     registry.save(&registry_path)?;
+    initialise_project(&settings.knowledge_root, &record.knowledge_path, &display)?;
     if json {
         println!(
             "{}",
@@ -262,10 +283,10 @@ fn projects(root: Option<PathBuf>, json: bool) -> Result<()> {
 
 fn current(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
     let (settings, record) = resolve_project(root, project)?;
-    let path = settings
-        .knowledge_root
-        .join(&record.knowledge_path)
-        .join("CURRENT.md");
+    let path = authorised_join(
+        &settings.knowledge_root,
+        &record.knowledge_path.join("CURRENT.md"),
+    )?;
     let text = std::fs::read_to_string(&path)?;
     if json {
         println!(
@@ -282,8 +303,15 @@ fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: boo
     let (settings, record) = resolve_project(root, project)?;
     let hits = memhive_search::search(&settings.knowledge_root, record.id.as_str(), query, 5)?;
     if hits.is_empty() {
+        if let Some(current) =
+            memhive_search::current_markdown(&settings.knowledge_root, record.id.as_str())?
+        {
+            eprintln!("insufficient evidence: no matching records");
+            eprintln!("CURRENT.md:");
+            eprint!("{current}");
+        }
         return Err(MemHiveError::msg(
-            "insufficient evidence: no matching records and CURRENT.md is missing",
+            "insufficient evidence: no matching records",
         ));
     }
     if json {
@@ -403,7 +431,7 @@ fn validate(root: Option<PathBuf>, project: Option<String>, all: bool, json: boo
         let (_, record) = resolve_project(Some(settings.knowledge_root.clone()), project)?;
         memhive_validator::validate_project(
             &settings.knowledge_root,
-            &settings.knowledge_root.join(record.knowledge_path),
+            &authorised_join(&settings.knowledge_root, &record.knowledge_path)?,
         )?
     };
     if json {
@@ -477,7 +505,25 @@ fn git_commit(
     let settings = load_settings(root)?;
     let repo = GitRepo::native();
     let status = repo.status(&settings.knowledge_root)?;
-    let paths = knowledge_commit_candidates(&settings.knowledge_root, &status.porcelain);
+    let mut paths = knowledge_commit_candidates(&settings.knowledge_root, &status.porcelain);
+    if let Some(project_id) = project.as_deref() {
+        let (_, record) = resolve_project(
+            Some(settings.knowledge_root.clone()),
+            Some(project_id.to_string()),
+        )?;
+        let prefix = record.knowledge_path.to_string_lossy().replace('\\', "/");
+        paths.retain(|path| {
+            let relative = path
+                .strip_prefix(&settings.knowledge_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            relative == prefix
+                || relative.starts_with(&(prefix.clone() + "/"))
+                || relative.starts_with("shared/")
+                || relative == ".gitignore"
+        });
+    }
     if paths.is_empty() {
         return Err(MemHiveError::Git("nothing to commit".to_string()));
     }
@@ -506,10 +552,16 @@ fn doctor(root: Option<PathBuf>, json: bool) -> Result<()> {
                 settings.knowledge_root.exists(),
                 settings.knowledge_root.display().to_string(),
             ));
+            let index_ok = memhive_search::index_path(&settings.knowledge_root).exists()
+                && !memhive_search::is_stale(&settings.knowledge_root).unwrap_or(true);
             checks.push((
                 "index",
-                memhive_search::index_path(&settings.knowledge_root).exists(),
-                "disposable SQLite index".to_string(),
+                index_ok,
+                if index_ok {
+                    "disposable SQLite index".to_string()
+                } else {
+                    "index missing or stale".to_string()
+                },
             ));
             let git =
                 CommandRequest::git(settings.knowledge_root.clone(), vec!["--version".into()]);

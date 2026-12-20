@@ -45,6 +45,11 @@ impl<E: CommandExecutor> GitRepo<E> {
 
     fn git_ok(&self, cwd: &Path, args: &[&str]) -> Result<String> {
         let result = self.git(cwd, args)?;
+        if result.truncated {
+            return Err(MemHiveError::Git(
+                "git output was truncated; refusing to continue".to_string(),
+            ));
+        }
         if result.exit_code != 0 {
             return Err(MemHiveError::Git(result.stderr.trim().to_string()));
         }
@@ -98,6 +103,9 @@ impl<E: CommandExecutor> GitWorkflow for GitRepo<E> {
         let staged_after = names(&self.git_ok(root, &["diff", "--cached", "--name-only"])?);
         for staged in &staged_after {
             if !path_is_allowed(staged, &allowed) {
+                for relative in &allowed {
+                    let _ = self.git(root, &["restore", "--staged", "--", relative]);
+                }
                 return Err(MemHiveError::Git(format!(
                     "refusing to commit unexpected staged file: {staged}"
                 )));
@@ -114,6 +122,16 @@ impl<E: CommandExecutor> GitWorkflow for GitRepo<E> {
     }
 
     fn identity(&self, workspace: &Path) -> Result<Option<String>> {
+        let toplevel = self.git(
+            workspace,
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+        )?;
+        if toplevel.exit_code != 0 {
+            return Ok(None);
+        }
+        if !same_path(workspace, Path::new(toplevel.stdout.trim())) {
+            return Ok(None);
+        }
         let result = self.git(
             workspace,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -143,6 +161,25 @@ fn normalize_git_path(path: impl AsRef<Path>) -> String {
         .replace('\\', "/")
         .trim_start_matches("./")
         .to_string()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left = strip_verbatim(fs_canonicalize(left).unwrap_or_else(|_| left.to_path_buf()));
+    let right = strip_verbatim(fs_canonicalize(right).unwrap_or_else(|_| right.to_path_buf()));
+    normalize_git_path(&left).eq_ignore_ascii_case(&normalize_git_path(&right))
+}
+
+fn fs_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
 }
 
 fn unquote_git_path(path: &str) -> String {
@@ -259,5 +296,16 @@ mod tests {
         assert_eq!(commit.len(), 40);
         let status = repo.status(dir.path()).unwrap();
         assert!(status.porcelain.trim().is_empty());
+    }
+
+    #[test]
+    fn subdirectory_does_not_receive_repository_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = GitRepo::native();
+        repo.init_if_needed(dir.path()).unwrap();
+        let nested = dir.path().join("apps").join("one");
+        fs::create_dir_all(&nested).unwrap();
+        assert!(repo.identity(dir.path()).unwrap().is_some());
+        assert!(repo.identity(&nested).unwrap().is_none());
     }
 }

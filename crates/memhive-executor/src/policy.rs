@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 pub const ALLOWED_EXECUTABLES: &[&str] = &["git", "git.exe"];
 
 pub fn is_allowed_executable(executable: &str) -> bool {
-    let name = Path::new(executable)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(executable);
+    if executable.contains('/') || executable.contains('\\') {
+        return false;
+    }
     ALLOWED_EXECUTABLES
         .iter()
-        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        .any(|allowed| executable.eq_ignore_ascii_case(allowed))
 }
 
 pub fn authorize(request: &CommandRequest, authorised_roots: &[PathBuf]) -> Result<()> {

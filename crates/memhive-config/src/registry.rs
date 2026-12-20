@@ -48,7 +48,7 @@ impl ProjectRegistry {
             fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(path, text)?;
+        memhive_storage::write_atomic(path, &text)?;
         Ok(())
     }
 
@@ -80,7 +80,6 @@ impl ProjectRegistry {
                     {
                         project.workspaces.push(workspace.clone());
                     }
-                    project.workspace = workspace;
                     project.updated_at = now_secs();
                     return Ok(project.clone());
                 }
@@ -150,22 +149,24 @@ impl ProjectRegistry {
             }
         }
 
-        if let Some(identity) = query.git_identity.as_deref() {
-            let matches: Vec<_> = self
-                .projects
-                .iter()
-                .filter(|project| project.git_identity.as_deref() == Some(identity))
-                .collect();
-            match matches.as_slice() {
-                [one] => return Ok(*one),
-                [] => {}
-                many => {
-                    return Err(MemHiveError::AmbiguousProject(
-                        many.iter()
-                            .map(|project| project.id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ))
+        if query.workspace.is_none() {
+            if let Some(identity) = query.git_identity.as_deref() {
+                let matches: Vec<_> = self
+                    .projects
+                    .iter()
+                    .filter(|project| project.git_identity.as_deref() == Some(identity))
+                    .collect();
+                match matches.as_slice() {
+                    [one] => return Ok(*one),
+                    [] => {}
+                    many => {
+                        return Err(MemHiveError::AmbiguousProject(
+                            many.iter()
+                                .map(|project| project.id.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ))
+                    }
                 }
             }
         }
@@ -286,6 +287,26 @@ mod tests {
         let err = registry
             .resolve(&ResolveQuery {
                 workspace: Some(PathBuf::from(r"D:\Projects\Other")),
+                ..ResolveQuery::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, MemHiveError::UnknownProject(_)));
+    }
+
+    #[test]
+    fn unknown_workspace_is_not_matched_by_git_identity() {
+        let mut registry = ProjectRegistry::default();
+        registry
+            .register(
+                "Example".into(),
+                PathBuf::from(r"D:\Projects\One"),
+                Some("git:abc".into()),
+            )
+            .unwrap();
+        let err = registry
+            .resolve(&ResolveQuery {
+                workspace: Some(PathBuf::from(r"D:\Projects\Sibling")),
+                git_identity: Some("git:abc".into()),
                 ..ResolveQuery::default()
             })
             .unwrap_err();

@@ -1,6 +1,7 @@
 /target/
 **/*.rs.bk
 .memhive/
+.ai-local/
 *.db
 *.db-journal
 .env

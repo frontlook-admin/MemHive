@@ -66,8 +66,8 @@ pub fn validate_project(knowledge_root: &Path, project_dir: &Path) -> Result<Vec
                     message: format!("broken link: {link}"),
                 });
             }
-            if let Ok(canonical_root) = authorised_join(knowledge_root, Path::new("projects")) {
-                if joined.starts_with(&canonical_root) && !joined.starts_with(project_dir) {
+            if let Ok(projects_root) = authorised_join(knowledge_root, Path::new("projects")) {
+                if leaves_project(&joined, project_dir, &projects_root) {
                     issues.push(ValidationIssue {
                         path: path.clone(),
                         message: format!("link leaves the project boundary: {link}"),
@@ -91,7 +91,47 @@ pub fn validate_root(knowledge_root: &Path) -> Result<Vec<ValidationIssue>> {
             issues.extend(validate_project(knowledge_root, &entry.path())?);
         }
     }
+    let shared = knowledge_root.join("shared");
+    if shared.exists() {
+        issues.extend(validate_shared(&shared)?);
+    }
     Ok(issues)
+}
+
+fn validate_shared(shared: &Path) -> Result<Vec<ValidationIssue>> {
+    let mut issues = Vec::new();
+    for relative in list_markdown(shared)? {
+        let path = shared.join(relative);
+        let text = fs::read_to_string(&path)?;
+        if memhive_storage::contains_secret(&text) {
+            issues.push(ValidationIssue {
+                path,
+                message: "record appears to contain a secret".to_string(),
+            });
+        }
+    }
+    Ok(issues)
+}
+
+fn leaves_project(joined: &Path, project_dir: &Path, projects_root: &Path) -> bool {
+    let resolved = normalize_lexically(joined);
+    let project = normalize_lexically(project_dir);
+    let projects = normalize_lexically(projects_root);
+    resolved.starts_with(&projects) && !resolved.starts_with(&project)
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

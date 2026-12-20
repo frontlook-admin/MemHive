@@ -41,10 +41,11 @@ pub fn rebuild(knowledge_root: &Path) -> Result<IndexManifest> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if db_path.exists() {
-        fs::remove_file(&db_path)?;
+    let tmp_db = knowledge_root.join(".memhive").join("index.rebuild.db");
+    if tmp_db.exists() {
+        fs::remove_file(&tmp_db)?;
     }
-    let conn = Connection::open(&db_path).map_err(sql_err)?;
+    let conn = Connection::open(&tmp_db).map_err(sql_err)?;
     conn.execute_batch(
         "
         CREATE TABLE records (
@@ -96,6 +97,11 @@ pub fn rebuild(knowledge_root: &Path) -> Result<IndexManifest> {
         generated_at: now_secs(),
         files,
     };
+    drop(conn);
+    if db_path.exists() {
+        fs::remove_file(&db_path)?;
+    }
+    fs::rename(&tmp_db, &db_path)?;
     fs::write(
         manifest_path(knowledge_root),
         serde_json::to_string_pretty(&manifest)?,
@@ -173,11 +179,6 @@ pub fn search(
     }
 
     hits.sort_by_key(|hit| !hit.governing);
-    if hits.is_empty() {
-        if let Some(current) = read_current(knowledge_root, project_id)? {
-            hits.push(current);
-        }
-    }
     hits.truncate(limit.max(1));
     Ok(hits)
 }
@@ -252,7 +253,34 @@ fn collect_hashes(
     Ok(())
 }
 
+pub fn current_markdown(knowledge_root: &Path, project_id: &str) -> Result<Option<String>> {
+    if !safe_project_id(project_id) {
+        return Err(MemHiveError::PathEscape(PathBuf::from(project_id)));
+    }
+    let path = memhive_storage::authorised_join(
+        knowledge_root,
+        Path::new("projects")
+            .join(project_id)
+            .join("CURRENT.md")
+            .as_path(),
+    )?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(fs::read_to_string(path)?))
+}
+
+fn safe_project_id(project_id: &str) -> bool {
+    !project_id.is_empty()
+        && project_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
 fn governing_paths(knowledge_root: &Path, project_id: &str) -> Result<Vec<String>> {
+    if !safe_project_id(project_id) {
+        return Err(MemHiveError::PathEscape(PathBuf::from(project_id)));
+    }
     let current = knowledge_root
         .join("projects")
         .join(project_id)
@@ -271,25 +299,6 @@ fn governing_paths(knowledge_root: &Path, project_id: &str) -> Result<Vec<String
             )
         })
         .collect())
-}
-
-fn read_current(knowledge_root: &Path, project_id: &str) -> Result<Option<SearchHit>> {
-    let path = knowledge_root
-        .join("projects")
-        .join(project_id)
-        .join("CURRENT.md");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let body = fs::read_to_string(&path)?;
-    Ok(Some(SearchHit {
-        project_id: project_id.to_string(),
-        path: format!("projects/{project_id}/CURRENT.md"),
-        title: "Current".to_string(),
-        status: "Recorded".to_string(),
-        excerpt: excerpt(&body, ""),
-        governing: true,
-    }))
 }
 
 fn status_for(conn: &Connection, project_id: &str, path: &str) -> Result<String> {

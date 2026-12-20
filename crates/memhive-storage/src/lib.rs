@@ -4,6 +4,10 @@ use memhive_core::{MemHiveError, Result};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const ROOT_GITIGNORE: &str = "\
 .memhive/\n\
@@ -76,12 +80,24 @@ pub fn authorised_join(root: &Path, relative: &Path) -> Result<PathBuf> {
         return Err(MemHiveError::PathEscape(relative.to_path_buf()));
     }
     let joined = root.join(relative);
-    let root_norm = normalize(root);
-    let joined_norm = normalize(&joined);
-    if joined_norm != root_norm && !joined_norm.starts_with(&(root_norm.clone() + "\\")) {
-        return Err(MemHiveError::PathEscape(joined));
-    }
+    ensure_within_root(root, &joined)?;
     Ok(joined)
+}
+
+pub fn ensure_within_root(root: &Path, path: &Path) -> Result<()> {
+    let root_norm = normalize(root);
+    let path_norm = normalize(path);
+    if path_norm != root_norm && !path_norm.starts_with(&(root_norm.clone() + "\\")) {
+        return Err(MemHiveError::PathEscape(path.to_path_buf()));
+    }
+    if let (Ok(root_real), Ok(path_real)) = (canonicalize_existing(root), real_path(path)) {
+        let root_real = normalize(&root_real);
+        let path_real = normalize(&path_real);
+        if path_real != root_real && !path_real.starts_with(&(root_real + "\\")) {
+            return Err(MemHiveError::PathEscape(path.to_path_buf()));
+        }
+    }
+    Ok(())
 }
 
 pub fn contains_secret(text: &str) -> bool {
@@ -105,6 +121,7 @@ pub fn list_markdown(root: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut files = Vec::new();
     let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
@@ -112,8 +129,14 @@ pub fn list_markdown(root: &Path) -> Result<Vec<PathBuf>> {
         });
     for entry in walker {
         let entry = entry.map_err(|err| MemHiveError::msg(err.to_string()))?;
+        if entry.file_type().is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+        if entry.file_type().is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("md")
+        {
+            ensure_within_root(root, path)?;
             let relative = path
                 .strip_prefix(root)
                 .map_err(|_| MemHiveError::PathEscape(path.to_path_buf()))?;
@@ -128,13 +151,13 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = unique_temp_path(path);
     {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    replace_file(&tmp, path)?;
     Ok(())
 }
 
@@ -152,6 +175,73 @@ fn write_if_missing(path: &Path, contents: &str) -> Result<()> {
         return Ok(());
     }
     write_atomic(path, contents)
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "memhive".to_string());
+    path.with_file_name(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        nanos,
+        count
+    ))
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> Result<()> {
+    if !dest.exists() {
+        fs::rename(tmp, dest)?;
+        return Ok(());
+    }
+    let backup = unique_temp_path(dest);
+    fs::rename(dest, &backup)?;
+    match fs::rename(tmp, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup, dest);
+            let _ = fs::remove_file(tmp);
+            Err(err.into())
+        }
+    }
+}
+
+fn canonicalize_existing(path: &Path) -> Result<PathBuf> {
+    Ok(strip_verbatim(fs::canonicalize(path)?))
+}
+
+fn real_path(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return canonicalize_existing(path);
+    }
+    let mut current = path.to_path_buf();
+    while let Some(parent) = current.parent() {
+        if parent.exists() {
+            let parent_real = canonicalize_existing(parent)?;
+            let suffix = path.strip_prefix(parent).unwrap_or(path);
+            return Ok(parent_real.join(suffix));
+        }
+        current = parent.to_path_buf();
+    }
+    Ok(path.to_path_buf())
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path
+    }
 }
 
 fn normalize(path: &Path) -> String {
@@ -182,5 +272,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = authorised_join(dir.path(), Path::new("..\\Windows")).unwrap_err();
         assert!(matches!(err, MemHiveError::PathEscape(_)));
+    }
+
+    #[test]
+    fn write_markdown_replaces_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.md");
+        write_markdown(&path, "# One\n").unwrap();
+        write_markdown(&path, "# Two\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# Two\n");
     }
 }

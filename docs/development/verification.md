@@ -16,7 +16,7 @@ Results:
 - `cargo fmt --all -- --check`: exit 0
 - `cargo check --workspace`: exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings`: no issues
-- `cargo test --workspace`: 16 passed
+- `cargo test --workspace`: 20 passed
 
 CLI smoke test used a temporary `MEMHIVE_CONFIG` and a knowledge root containing a space:
 

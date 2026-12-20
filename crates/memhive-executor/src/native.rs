@@ -3,7 +3,7 @@ use crate::{CommandExecutor, CommandRequest, CommandResult};
 use memhive_core::{MemHiveError, Result};
 use std::env;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,7 +49,8 @@ impl CommandExecutor for FastshExecutor {
         ];
         match run_process(&self.binary.to_string_lossy(), &args, request) {
             Ok(result) => Ok(result),
-            Err(_) => NativeExecutor.execute(request),
+            Err(MemHiveError::Execution(_)) => NativeExecutor.execute(request),
+            Err(err) => Err(err),
         }
     }
 }
@@ -57,12 +58,12 @@ impl CommandExecutor for FastshExecutor {
 pub fn find_fastsh() -> Option<PathBuf> {
     if let Ok(path) = env::var("MEMHIVE_FASTSH") {
         let candidate = PathBuf::from(path);
-        if candidate.exists() {
+        if is_fastsh_binary(&candidate) {
             return Some(candidate);
         }
     }
     if let Some(local) = dirs_local_fastsh() {
-        if local.exists() {
+        if is_fastsh_binary(&local) {
             return Some(local);
         }
     }
@@ -73,9 +74,20 @@ pub fn find_fastsh() -> Option<PathBuf> {
             } else {
                 "fastsh"
             });
-            candidate.exists().then_some(candidate)
+            is_fastsh_binary(&candidate).then_some(candidate)
         })
     })
+}
+
+fn is_fastsh_binary(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| {
+                name.eq_ignore_ascii_case("fastsh") || name.eq_ignore_ascii_case("fastsh.exe")
+            })
+            .unwrap_or(false)
 }
 
 fn dirs_local_fastsh() -> Option<PathBuf> {
