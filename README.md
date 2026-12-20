@@ -72,11 +72,11 @@ memhive why <query>
 memhive challenge <proposal>
 memhive progress
 memhive handover
-memhive document ingest <path>
+memhive document ingest <path> [--dry-run] [--recursive]
 memhive document inspect <path>
 memhive document analyse <path>
-memhive document compare <left> <right>
-memhive document status
+memhive document compare <left> [right]
+memhive document status [document-id]
 memhive decision transition <id> <status>
 memhive decision successor <previous> <successor> --file <path>
 memhive task transition <id> <status>
@@ -91,6 +91,16 @@ memhive preferences
 ## Authority
 
 Markdown is the source of truth. SQLite indexes, graphs, extraction caches, and search results are disposable. Retrieval ranking does not grant acceptance. Capture, challenge, and document ingest create proposals or drafts, never accepted decisions.
+
+A successor starts as Proposed. Move it to UnderReview and record `accepted_by`, `accepted_at` (YYYY-MM-DD), and `approval_evidence` before accepting it. Acceptance updates `CURRENT.md` and supersedes the predecessor.
+
+Acceptance and deprecation update decision links in related planning records and add `pending_decision_reviews`. Review the affected plan or task, update its Markdown, and clear the resolved review entries. Existing task statuses preserve their history.
+
+When a task moves to Verified, MemHive fingerprints its workspace inputs and evidence. Set `verification_inputs: [path/to/source, path/to/test]` to limit verification to specific workspace files. The default covers tracked and nonignored files in Git workspaces and regular files in other workspaces. Progress, requirement gaps, and handover flag changed or unrecorded verification. Reverify a Verified task after checking its evidence. Reopen a Completed task through InProgress before verifying it again.
+
+Document ingest returns an ID used by `document status` to check the current source hash. Reingest a changed source to refresh its search entry. Pass one file to `document compare` to preview related project knowledge or two files to compare source hashes.
+
+PDF extraction runs in a worker with a 15-second deadline and a 512 MiB memory limit on Windows and Linux.
 
 ## Documentation
 

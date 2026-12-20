@@ -64,8 +64,8 @@ pub fn apply_reviewed(root: &Path) -> Result<Vec<CompactPlan>> {
             continue;
         }
         let original = fs::read_to_string(root.join(&plan.path))?;
-        if memhive_parser::parse_markdown(&original).status
-            == Some(memhive_core::RecordStatus::Accepted)
+        if protected_record(&plan.path, &original)
+            || deterministic_compact(&original) != plan.proposed
         {
             continue;
         }
@@ -81,6 +81,9 @@ pub fn plan_compact(root: &Path) -> Result<Vec<CompactPlan>> {
     for relative in list_markdown(root)? {
         let path = root.join(&relative);
         let original = fs::read_to_string(&path)?;
+        if protected_record(&relative, &original) {
+            continue;
+        }
         let proposed = deterministic_compact(&original);
         if proposed != original {
             plans.push(CompactPlan {
@@ -92,6 +95,24 @@ pub fn plan_compact(root: &Path) -> Result<Vec<CompactPlan>> {
         }
     }
     Ok(plans)
+}
+
+fn protected_record(path: &Path, text: &str) -> bool {
+    use memhive_core::{DecisionStatus, RecordStatus};
+    let parsed = memhive_parser::parse_markdown(text);
+    path.file_name().is_some_and(|name| name == "CURRENT.md")
+        || parsed.status == Some(RecordStatus::Accepted)
+        || (path
+            .components()
+            .any(|part| part.as_os_str() == "decisions")
+            && matches!(
+                parsed.decision_status,
+                Some(
+                    DecisionStatus::Rejected
+                        | DecisionStatus::Deprecated
+                        | DecisionStatus::Superseded
+                )
+            ))
 }
 
 pub fn deterministic_compact(text: &str) -> String {

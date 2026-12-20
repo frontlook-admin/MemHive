@@ -166,6 +166,7 @@ fn tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
                     "project_id": { "type": "string" }
                 },
                 "required": ["path"]
@@ -290,6 +291,7 @@ fn tool_search(args: &Value) -> Result<Value> {
             &settings.knowledge_root,
             project.id.as_str(),
             &project_dir(&settings, &project)?,
+            &project.workspace,
             query,
         )?));
     }
@@ -310,6 +312,7 @@ fn tool_search(args: &Value) -> Result<Value> {
                     "status": hit.status,
                     "governing": hit.governing,
                     "label": hit.label,
+                    "related": hit.related,
                     "excerpt": hit.excerpt
                 })
             })
@@ -366,6 +369,7 @@ fn tool_resume(args: &Value) -> Result<Value> {
         &settings.knowledge_root,
         project.id.as_str(),
         &project_dir(&settings, &project)?,
+        &project.workspace,
     )?))
 }
 
@@ -411,14 +415,18 @@ fn tool_challenge(args: &Value) -> Result<Value> {
 fn tool_progress(args: &Value) -> Result<Value> {
     let settings = Settings::load()?;
     let project = resolve_from_args(&settings, args)?;
-    let report = memhive_planning::progress(&project_dir(&settings, &project)?)?;
+    let report =
+        memhive_planning::progress(&project_dir(&settings, &project)?, &project.workspace)?;
     Ok(ok_text(serde_json::to_string_pretty(&json!({
+        "milestone": report.milestone,
         "completed": report.completed,
         "verified": report.verified,
         "in_progress": report.in_progress,
         "remaining": report.remaining,
         "blocked": report.blocked,
         "needs_verification": report.needs_verification,
+        "verification_issues": report.verification_issues,
+        "pending_decision_reviews": report.pending_decision_reviews,
         "next_action": report.next_action,
         "weighted_percent": report.weighted_percent,
         "limitation": report.limitation
@@ -428,9 +436,10 @@ fn tool_progress(args: &Value) -> Result<Value> {
 fn tool_handover(args: &Value) -> Result<Value> {
     let settings = Settings::load()?;
     let project = resolve_from_args(&settings, args)?;
-    Ok(ok_text(memhive_planning::handover(&project_dir(
-        &settings, &project,
-    )?)?))
+    Ok(ok_text(memhive_planning::handover(
+        &project_dir(&settings, &project)?,
+        &project.workspace,
+    )?))
 }
 
 fn tool_document_ingest(args: &Value) -> Result<Value> {
@@ -440,12 +449,16 @@ fn tool_document_ingest(args: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| MemHiveError::msg("path is required"))?;
     let project = resolve_from_args(&settings, args)?;
-    let proposal = memhive_document::ingest(
+    let proposal = memhive_document::ingest_with_options(
         &settings.knowledge_root,
         project.id.as_str(),
         &project_dir(&settings, &project)?,
         Some(&project.workspace),
         std::path::Path::new(path),
+        settings.challenge_mode,
+        args.get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     )?;
     Ok(ok_text(serde_json::to_string_pretty(&proposal)?))
 }
@@ -457,13 +470,16 @@ fn tool_document_analyse(args: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| MemHiveError::msg("path is required"))?;
     let project = resolve_from_args(&settings, args)?;
-    let extracted = memhive_document::inspect_for_project(
+    let proposal = memhive_document::ingest_with_options(
         &settings.knowledge_root,
+        project.id.as_str(),
         &project_dir(&settings, &project)?,
         Some(&project.workspace),
         std::path::Path::new(path),
+        settings.challenge_mode,
+        true,
     )?;
-    Ok(ok_text(memhive_document::analyse_extracted(&extracted)?))
+    Ok(ok_text(serde_json::to_string_pretty(&proposal)?))
 }
 
 fn tool_lessons(args: &Value) -> Result<Value> {
@@ -510,7 +526,7 @@ fn tool_task_transition(args: &Value) -> Result<Value> {
         .ok_or_else(|| MemHiveError::msg(format!("unknown task status: {status}")))?;
     let dir = project_dir(&settings, &project)?;
     let path = memhive_planning::find_task(&dir, id)?;
-    memhive_planning::apply_task_transition(&path, to)?;
+    memhive_planning::apply_task_transition(&path, to, &project.workspace)?;
     Ok(ok_text(format!("{id} -> {}", to.as_str())))
 }
 

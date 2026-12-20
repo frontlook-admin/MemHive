@@ -37,13 +37,12 @@ pub fn parse_markdown(text: &str) -> ParsedRecord {
     let mut title = front_matter
         .as_ref()
         .and_then(|matter| matter.get("title").map(str::to_string));
-    let mut status = None;
-    let mut decision_status = front_matter
+    let explicit_status = front_matter
         .as_ref()
-        .and_then(|matter| matter.get("status").and_then(DecisionStatus::parse));
-    let mut task_status = front_matter
-        .as_ref()
-        .and_then(|matter| matter.get("status").and_then(TaskStatus::parse));
+        .and_then(|matter| matter.get("status"));
+    let mut status = explicit_status.and_then(parse_status_value);
+    let mut decision_status = explicit_status.and_then(DecisionStatus::parse);
+    let mut task_status = explicit_status.and_then(TaskStatus::parse);
     let id = front_matter
         .as_ref()
         .and_then(|matter| matter.get("id").map(str::to_string));
@@ -58,24 +57,14 @@ pub fn parse_markdown(text: &str) -> ParsedRecord {
         if let Some(value) = line.strip_prefix("## ") {
             headings.push(value.trim().to_string());
         }
-        if status.is_none() {
-            status = parse_status(line);
-        }
-        if decision_status.is_none() {
-            decision_status = parse_decision_status_line(line);
-        }
-        if task_status.is_none() {
-            task_status = parse_task_status_line(line);
+        if explicit_status.is_none() {
+            if let Some(value) = status_value(line) {
+                status = status.or_else(|| parse_status_value(value));
+                decision_status = decision_status.or_else(|| DecisionStatus::parse(value));
+                task_status = task_status.or_else(|| TaskStatus::parse(value));
+            }
         }
         links.extend(extract_links(line));
-    }
-    if status.is_none() {
-        if let Some(value) = front_matter
-            .as_ref()
-            .and_then(|matter| matter.get("status"))
-        {
-            status = parse_status(&format!("Status: {value}"));
-        }
     }
     ParsedRecord {
         title,
@@ -91,25 +80,74 @@ pub fn parse_markdown(text: &str) -> ParsedRecord {
 }
 
 fn split_front_matter(text: &str) -> (Option<FrontMatter>, &str) {
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if !trimmed.starts_with("---\n") && !trimmed.starts_with("---\r\n") {
-        return (None, text);
+    match front_matter_parts(text) {
+        Some((_, yaml, body)) => (Some(parse_front_matter(yaml)), body),
+        None => (None, text),
     }
-    let rest = if let Some(value) = trimmed.strip_prefix("---\r\n") {
-        value
+}
+
+fn front_matter_parts(text: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = trimmed.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end_matches(['\r', '\n']) != "---" {
+        return None;
+    }
+    let mut offset = first.len();
+    for line in lines {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((
+                &text[..text.len() - trimmed.len() + first.len()],
+                &trimmed[first.len()..offset],
+                &trimmed[offset + line.len()..],
+            ));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+pub fn set_front_matter_fields(text: &str, fields: &[(&str, &str)]) -> String {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let start = if newline == "\r\n" {
+        "---\r\n"
     } else {
-        &trimmed[4..]
+        "---\n"
     };
-    let Some(end) = rest.find("\n---") else {
-        return (None, text);
-    };
-    let yaml = &rest[..end];
-    let after = &rest[end + 4..];
-    let body = after
-        .strip_prefix("\r\n")
-        .or_else(|| after.strip_prefix('\n'))
-        .unwrap_or(after);
-    (Some(parse_front_matter(yaml)), body)
+    let (start, yaml, body) = front_matter_parts(text).unwrap_or((start, "", text));
+    let mut updated = start.to_string();
+    let mut replace = false;
+    for line in yaml.split_inclusive('\n') {
+        if line.trim_start().starts_with("- ") || line.starts_with([' ', '\t']) {
+            if replace {
+                continue;
+            }
+        } else {
+            replace = line
+                .split_once(':')
+                .is_some_and(|(key, _)| fields.iter().any(|(field, _)| key.trim() == *field));
+            if replace {
+                continue;
+            }
+        }
+        updated.push_str(line);
+    }
+    for (key, value) in fields {
+        updated.push_str(&format!("{key}: {value}{newline}"));
+    }
+    updated.push_str("---");
+    updated.push_str(newline);
+    updated.push_str(body);
+    updated
+}
+
+pub fn set_status(text: &str, status: &str) -> String {
+    if front_matter_parts(text).is_none() {
+        if let Some(line) = text.lines().find(|line| status_value(line).is_some()) {
+            return text.replacen(line, &format!("Status: {status}"), 1);
+        }
+    }
+    set_front_matter_fields(text, &[("status", status)])
 }
 
 fn parse_front_matter(yaml: &str) -> FrontMatter {
@@ -148,6 +186,10 @@ fn parse_front_matter(yaml: &str) -> FrontMatter {
             continue;
         }
         if value.starts_with('[') && value.ends_with(']') {
+            if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
+                lists.insert(key, items);
+                continue;
+            }
             let inner = &value[1..value.len() - 1];
             let items = inner
                 .split(',')
@@ -165,8 +207,9 @@ fn parse_front_matter(yaml: &str) -> FrontMatter {
 
 fn unquote(value: &str) -> String {
     let value = value.trim();
-    if (value.starts_with('"') && value.ends_with('"'))
-        || (value.starts_with('\'') && value.ends_with('\''))
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
     {
         value[1..value.len() - 1].to_string()
     } else {
@@ -192,8 +235,7 @@ fn extract_links(line: &str) -> Vec<String> {
     links
 }
 
-fn parse_status(line: &str) -> Option<RecordStatus> {
-    let value = status_value(line)?;
+fn parse_status_value(value: &str) -> Option<RecordStatus> {
     match value {
         "Draft" | "draft" => Some(RecordStatus::Draft),
         "Proposed" | "proposed" => Some(RecordStatus::Proposed),
@@ -204,14 +246,6 @@ fn parse_status(line: &str) -> Option<RecordStatus> {
         "Recorded" | "recorded" => Some(RecordStatus::Recorded),
         _ => None,
     }
-}
-
-fn parse_decision_status_line(line: &str) -> Option<DecisionStatus> {
-    DecisionStatus::parse(status_value(line)?)
-}
-
-fn parse_task_status_line(line: &str) -> Option<TaskStatus> {
-    TaskStatus::parse(status_value(line)?)
 }
 
 fn status_value(line: &str) -> Option<&str> {

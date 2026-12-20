@@ -1,6 +1,6 @@
 //! Explicit knowledge relationships derived from Markdown links and front matter.
 
-use memhive_parser::parse_markdown;
+use memhive_parser::{parse_markdown, ParsedRecord};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +11,10 @@ pub struct GraphEdge {
 }
 
 pub fn edges_from_markdown(path: &Path, text: &str) -> Vec<GraphEdge> {
-    let parsed = parse_markdown(text);
+    edges_from_record(path, parse_markdown(text))
+}
+
+pub fn edges_from_record(path: &Path, parsed: ParsedRecord) -> Vec<GraphEdge> {
     let mut edges: Vec<GraphEdge> = parsed
         .links
         .into_iter()

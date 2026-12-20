@@ -127,6 +127,7 @@ pub fn list_markdown(root: &Path) -> Result<Vec<PathBuf>> {
     }
     let mut files = Vec::new();
     let walker = walkdir::WalkDir::new(root)
+        .follow_root_links(false)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
@@ -151,6 +152,19 @@ pub fn list_markdown(root: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+pub fn lock_project(project_dir: &Path) -> Result<fs::File> {
+    let path = authorised_join(project_dir, Path::new(".memhive/write.lock"))?;
+    fs::create_dir_all(project_dir.join(".memhive"))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {

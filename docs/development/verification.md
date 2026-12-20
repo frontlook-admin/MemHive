@@ -16,7 +16,11 @@ Results:
 - `cargo fmt --all -- --check`: exit 0
 - `cargo check --workspace`: exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings`: no issues
-- `cargo test --workspace`: 50 passed
+- `cargo test --workspace`: 60 passed
+
+The Windows CLI smoke test exercised recursive dry-run ingest, proposal-only ingest, and source status before and after a file change. On the same machine, nine warm debug CLI searches had a median of 94.5 ms with 100 active-project records and 93.7 ms after adding 2,000 unrelated records. Timings include process startup.
+
+The follow-up Windows tests verified changed and deleted inputs, ignored Git output, approval-triggered plan updates, digital PDF extraction through the CLI, rejection of an over-limit worker allocation, and worker termination on timeout.
 
 ## Implemented
 

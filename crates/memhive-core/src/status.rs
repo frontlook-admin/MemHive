@@ -129,6 +129,7 @@ impl TaskStatus {
                 | (Self::Implemented, Self::InProgress)
                 | (Self::Verified, Self::Completed)
                 | (Self::Verified, Self::InProgress)
+                | (Self::Completed, Self::InProgress)
         )
     }
 }

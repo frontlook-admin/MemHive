@@ -246,6 +246,29 @@ fn document_ingest_stays_proposed() {
     let text = String::from_utf8_lossy(&ingest.stdout);
     assert!(text.contains("Proposed"));
     assert!(!text.contains("Accepted"));
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let pdf = workspace.join("source.pdf");
+        fs::write(&pdf, include_bytes!("fixtures/text.pdf")).unwrap();
+        let inspection = memhive()
+            .env("MEMHIVE_CONFIG", &config)
+            .current_dir(&workspace)
+            .args(["--json", "document", "inspect", pdf.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            inspection.status.success(),
+            "{}",
+            String::from_utf8_lossy(&inspection.stderr)
+        );
+        let document: serde_json::Value = serde_json::from_slice(&inspection.stdout).unwrap();
+        assert_eq!(document["sections"][0]["location"], "page 1");
+        assert!(document["sections"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Bounded PDF worker"));
+    }
 }
 
 #[test]
@@ -283,7 +306,7 @@ fn decision_transition_updates_current_and_compact_apply_needs_review() {
     let project = root.join("projects").join(&project_id);
     fs::write(
         project.join("decisions").join("DEC-0001.md"),
-        "---\nid: DEC-0001\ntitle: Database Selection\nstatus: UnderReview\naccepted_at: 2026-01-01\naccepted_by: user\n---\n\n# Database Selection\n\nUse SQLite.\n",
+        "---\nid: DEC-0001\ntitle: Database Selection\nstatus: UnderReview\naccepted_at: 2026-01-01\naccepted_by: user\napproval_evidence: [User approved SQLite in review]\n---\n\n# Database Selection\n\nUse SQLite.\n",
     )
     .unwrap();
     let transition = memhive()

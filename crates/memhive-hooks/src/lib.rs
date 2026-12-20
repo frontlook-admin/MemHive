@@ -83,12 +83,17 @@ fn resolve_active() -> Result<(Settings, memhive_config::ProjectRecord, std::pat
 
 fn resume_context() -> Result<String> {
     let (settings, project, dir) = resolve_active()?;
-    memhive_planning::resume(&settings.knowledge_root, project.id.as_str(), &dir)
+    memhive_planning::resume(
+        &settings.knowledge_root,
+        project.id.as_str(),
+        &dir,
+        &project.workspace,
+    )
 }
 
 fn handover_context() -> Result<String> {
-    let (_, _, dir) = resolve_active()?;
-    memhive_planning::handover(&dir)
+    let (_, project, dir) = resolve_active()?;
+    memhive_planning::handover(&dir, &project.workspace)
 }
 
 fn challenge_context(text: &str) -> Result<String> {

@@ -1,13 +1,17 @@
 //! Digital document extraction. Extracted text is never accepted knowledge.
 
-use calamine::{open_workbook_auto, Data, Reader};
+mod pdf;
+pub use pdf::worker as pdf_worker;
+
+use calamine::{DataRef, Reader, Xlsx};
 use hex::encode;
 use memhive_core::{ChallengeMode, MemHiveError, Result};
 use memhive_storage::{authorised_join, contains_secret, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -68,6 +72,10 @@ pub struct DocumentCandidate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentProposal {
+    pub document_id: String,
+    pub candidates: Vec<DocumentCandidate>,
+    pub comparison: String,
+    pub matching_records: Vec<String>,
     pub label: ResultLabel,
     pub status: String,
     pub source_hash: String,
@@ -103,31 +111,50 @@ pub fn detect_format(path: &Path) -> Result<DocumentFormat> {
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(encode(Sha256::digest(&bytes)))
+    Ok(encode(Sha256::digest(read_source(path)?)))
+}
+
+fn read_source(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_DOCUMENT_BYTES {
+        return Err(MemHiveError::msg(
+            "document is not a regular file or exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(MemHiveError::msg("document exceeds size limit"));
+    }
+    Ok(bytes)
 }
 
 pub fn extract(path: &Path) -> Result<ExtractedDocument> {
-    let metadata = fs::metadata(path)?;
-    if metadata.len() > MAX_DOCUMENT_BYTES {
-        return Err(MemHiveError::msg("document exceeds size limit"));
-    }
     let format = detect_format(path)?;
-    let source_hash = hash_file(path)?;
-    let mut extracted = match format {
+    let bytes = read_source(path)?;
+    let source_hash = encode(Sha256::digest(&bytes));
+    extract_bytes(path, format, &source_hash, bytes)
+}
+
+fn extract_bytes(
+    path: &Path,
+    format: DocumentFormat,
+    source_hash: &str,
+    bytes: Vec<u8>,
+) -> Result<ExtractedDocument> {
+    match format {
         DocumentFormat::Markdown
         | DocumentFormat::Text
         | DocumentFormat::Json
         | DocumentFormat::Yaml
         | DocumentFormat::Xml
-        | DocumentFormat::Csv => extract_text_like(path, format, &source_hash)?,
-        DocumentFormat::Html => extract_html(path, &source_hash)?,
-        DocumentFormat::Pdf => extract_pdf(path, &source_hash)?,
-        DocumentFormat::Docx => extract_docx(path, &source_hash)?,
-        DocumentFormat::Xlsx => extract_xlsx(path, &source_hash)?,
-    };
-    extracted.source_path = path.display().to_string();
-    Ok(extracted)
+        | DocumentFormat::Csv => extract_text_like(path, format, source_hash, bytes),
+        DocumentFormat::Html => extract_html(path, source_hash, bytes),
+        DocumentFormat::Pdf => extract_pdf(path, source_hash, &bytes),
+        DocumentFormat::Docx => extract_docx(path, source_hash, &bytes),
+        DocumentFormat::Xlsx => extract_xlsx(path, source_hash, &bytes),
+    }
 }
 
 pub fn ingest(
@@ -137,57 +164,153 @@ pub fn ingest(
     workspace: Option<&Path>,
     source: &Path,
 ) -> Result<DocumentProposal> {
-    let authorised = authorise_source(knowledge_root, project_dir, workspace, source)?;
-    let extracted = extract(&authorised)?;
-    if let Some(reason) = extracted.unsupported.clone() {
+    ingest_with_options(
+        knowledge_root,
+        project_id,
+        project_dir,
+        workspace,
+        source,
+        ChallengeMode::Balanced,
+        false,
+    )
+}
+
+pub fn ingest_with_options(
+    knowledge_root: &Path,
+    project_id: &str,
+    project_dir: &Path,
+    workspace: Option<&Path>,
+    source: &Path,
+    mode: ChallengeMode,
+    dry_run: bool,
+) -> Result<DocumentProposal> {
+    let path = authorise_source(knowledge_root, project_dir, workspace, source)?;
+    let format = detect_format(&path)?;
+    let _lock = (!dry_run)
+        .then(|| memhive_storage::lock_project(project_dir))
+        .transpose()?;
+    let bytes = read_source(&path)?;
+    let source_hash = encode(Sha256::digest(&bytes));
+    let source_path = path.to_string_lossy();
+    let document_id = encode(Sha256::digest(source_path.as_bytes()));
+    let dir = authorised_cache_dir(knowledge_root, project_id)?;
+    let cache = authorised_join(&dir, &PathBuf::from(format!("{document_id}.json")))?;
+    let previous = read_cached(&cache)?;
+    let duplicate = previous
+        .as_ref()
+        .is_some_and(|cached| cached.source_hash == source_hash);
+    let changed = previous.is_some() && !duplicate;
+    let extracted = if let Some(cached) = previous.filter(|_| duplicate) {
+        cached
+    } else {
+        extract_bytes(&path, format, &source_hash, bytes)?
+    };
+    if let Some(reason) = extracted.unsupported {
         return Err(MemHiveError::msg(reason));
     }
-    let duplicate = cache_dir(knowledge_root, project_id)
-        .join(format!("{}.json", extracted.source_hash))
-        .exists();
-    let summary = extracted
+    if extracted
         .sections
         .iter()
-        .map(|section| section.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if contains_secret(&summary) {
+        .any(|section| contains_secret(&section.content))
+    {
         return Err(MemHiveError::msg(
             "extracted document appears to contain a secret",
         ));
     }
-    cache_extraction(knowledge_root, project_id, &extracted)?;
-    let existing = memhive_search::search(knowledge_root, project_id, first_terms(&summary), 5)
-        .unwrap_or_default();
+    let candidates = propose_candidates(&extracted);
     let mut challenge = None;
-    if !summary.trim().is_empty() {
-        let result =
-            memhive_decisions::challenge(project_dir, &summary, ChallengeMode::Balanced, false)?;
-        if result.class != memhive_decisions::ConflictClass::Compatible
-            && result.class != memhive_decisions::ConflictClass::InsufficientEvidence
-        {
-            challenge = Some(format!("{:?}: {}", result.class, result.summary));
-        }
-    }
-    let mut proposal_summary = format!(
+    let mut summary = format!(
         "proposal only; extracted {} section(s) from {}",
         extracted.sections.len(),
-        authorised.display()
+        path.display()
     );
     if duplicate {
-        proposal_summary.push_str("; duplicate hash already cached");
+        summary.push_str("; duplicate hash already cached");
+    } else if changed {
+        summary.push_str("; source changed, review linked knowledge");
     }
-    if !existing.is_empty() {
-        proposal_summary.push_str("; existing knowledge hits remain authoritative");
+    let mut matching_records = Vec::new();
+    let mut comparison = "InsufficientEvidence";
+    if let Some(first) = candidates.first() {
+        let proposed = candidates
+            .iter()
+            .map(|candidate| candidate.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = memhive_decisions::challenge(project_dir, &proposed, mode, false)?;
+        if matches!(
+            result.class,
+            memhive_decisions::ConflictClass::PotentialConflict
+                | memhive_decisions::ConflictClass::HardConflict
+        ) {
+            challenge = Some(format!("{:?}: {}", result.class, result.summary));
+        }
+        let terms = first
+            .text
+            .split_whitespace()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let search = if dry_run {
+            memhive_search::preview
+        } else {
+            memhive_search::search
+        };
+        let existing = search(knowledge_root, project_id, &terms, 8)?;
+        let records: Vec<_> = existing
+            .iter()
+            .filter(|hit| hit.label != "UnverifiedExtraction")
+            .collect();
+        matching_records = records.iter().map(|hit| hit.path.clone()).collect();
+        comparison = if challenge.is_some() {
+            "PotentialConflict"
+        } else if duplicate || records.iter().any(|hit| hit.excerpt.contains(&first.text)) {
+            "Duplicate"
+        } else if records.is_empty() {
+            "NewKnowledge"
+        } else {
+            "UpdateCandidate"
+        };
+    }
+    if !dry_run && !duplicate {
+        write_atomic(&cache, &serde_json::to_string(&extracted)?)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let former = entry.path();
+            if former != cache
+                && entry.file_type()?.is_file()
+                && former.extension().is_some_and(|ext| ext == "json")
+                && read_cached(&former)?.is_some_and(|cached| {
+                    cached.source_path == source_path
+                        && former
+                            .file_stem()
+                            .is_some_and(|stem| stem == cached.source_hash.as_str())
+                })
+            {
+                fs::remove_file(former)?;
+            }
+        }
     }
     Ok(DocumentProposal {
+        document_id,
+        candidates,
+        comparison: comparison.to_string(),
+        matching_records,
         label: ResultLabel::ProposedKnowledge,
         status: "Proposed".to_string(),
         source_hash: extracted.source_hash,
         source_path: extracted.source_path,
-        summary: proposal_summary,
+        summary,
         challenge,
     })
+}
+
+fn read_cached(path: &Path) -> Result<Option<ExtractedDocument>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(serde_json::from_str(&text).ok()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub fn inspect(path: &Path) -> Result<ExtractedDocument> {
@@ -230,12 +353,17 @@ pub fn propose_candidates(extracted: &ExtractedDocument) -> Vec<DocumentCandidat
     let mut candidates = Vec::new();
     for section in &extracted.sections {
         for line in section.content.lines() {
+            if candidates.len() == 100 {
+                return candidates;
+            }
             let text = line.trim();
             if text.is_empty() {
                 continue;
             }
             let lowered = text.to_ascii_lowercase();
-            let kind = if lowered.contains("shall") || lowered.contains("must ") {
+            let kind = if lowered.contains("constraint") {
+                "Constraint"
+            } else if lowered.contains("shall") || lowered.contains("must ") {
                 "Requirement"
             } else if lowered.contains("decid") {
                 "Decision"
@@ -243,6 +371,12 @@ pub fn propose_candidates(extracted: &ExtractedDocument) -> Vec<DocumentCandidat
                 "RejectedAlternative"
             } else if lowered.contains('?') {
                 "OpenQuestion"
+            } else if lowered.contains("milestone") {
+                "Milestone"
+            } else if lowered.contains("depends on") || lowered.contains("dependency") {
+                "Dependency"
+            } else if lowered.starts_with("task:") || lowered.starts_with("todo:") {
+                "Task"
             } else if lowered.contains("block") {
                 "Blocker"
             } else if lowered.contains("risk") {
@@ -259,7 +393,7 @@ pub fn propose_candidates(extracted: &ExtractedDocument) -> Vec<DocumentCandidat
                 source_path: extracted.source_path.clone(),
                 source_hash: extracted.source_hash.clone(),
                 location: section.location.clone(),
-                text: text.to_string(),
+                text: text.chars().take(800).collect(),
             });
         }
     }
@@ -269,33 +403,108 @@ pub fn propose_candidates(extracted: &ExtractedDocument) -> Vec<DocumentCandidat
 pub fn compare(left: &Path, right: &Path) -> Result<String> {
     reject_parent_escape(left)?;
     reject_parent_escape(right)?;
-    let first = extract(left)?;
-    let second = extract(right)?;
-    if first.source_hash == second.source_hash {
-        Ok("identical source hash".to_string())
+    detect_format(left)?;
+    detect_format(right)?;
+    let first = hash_file(left)?;
+    let second = hash_file(right)?;
+    Ok(compare_hashes(&first, &second))
+}
+
+fn compare_hashes(first: &str, second: &str) -> String {
+    if first == second {
+        "identical source hash".to_string()
     } else {
-        Ok(format!(
-            "source changed: {} -> {}",
-            first.source_hash, second.source_hash
-        ))
+        format!("source changed: {first} -> {second}")
     }
 }
 
+pub fn compare_for_project(
+    knowledge_root: &Path,
+    project_dir: &Path,
+    workspace: Option<&Path>,
+    left: &Path,
+    right: &Path,
+) -> Result<String> {
+    let first = authorise_source(knowledge_root, project_dir, workspace, left)?;
+    let second = authorise_source(knowledge_root, project_dir, workspace, right)?;
+    compare(&first, &second)
+}
+
 pub fn status(knowledge_root: &Path, project_id: &str) -> Result<String> {
-    let dir = cache_dir(knowledge_root, project_id);
+    let dir = authorised_cache_dir(knowledge_root, project_id)?;
     if !dir.exists() {
         return Ok("no cached extractions".to_string());
     }
-    let count = fs::read_dir(&dir)?.count();
+    let count = fs::read_dir(&dir)?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
     Ok(format!("{count} cached extraction(s) under .memhive"))
+}
+
+pub fn source_status(
+    knowledge_root: &Path,
+    project_id: &str,
+    project_dir: &Path,
+    workspace: Option<&Path>,
+    id: &str,
+) -> Result<String> {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(MemHiveError::msg("invalid document id"));
+    }
+    let dir = authorised_cache_dir(knowledge_root, project_id)?;
+    let cache = authorised_join(&dir, &PathBuf::from(format!("{id}.json")))?;
+    let cached = read_cached(&cache)?.ok_or_else(|| MemHiveError::msg("unknown document id"))?;
+    let source = PathBuf::from(&cached.source_path);
+    let source = authorise_source(knowledge_root, project_dir, workspace, &source)?;
+    let hash = hash_file(&source)?;
+    Ok(compare_hashes(&cached.source_hash, &hash))
+}
+
+pub fn document_paths(
+    knowledge_root: &Path,
+    project_dir: &Path,
+    workspace: Option<&Path>,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let dir = authorise_source(knowledge_root, project_dir, workspace, path)?;
+    if !dir.is_dir() {
+        return Err(MemHiveError::msg("recursive ingest requires a directory"));
+    }
+    let walker = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !matches!(entry.file_name().to_str(), Some(".git" | ".memhive"))
+        });
+    let mut paths = Vec::new();
+    for (visited, entry) in walker.enumerate() {
+        let entry = entry.map_err(|err| MemHiveError::msg(err.to_string()))?;
+        if visited >= 4096 {
+            return Err(MemHiveError::msg(
+                "recursive ingest exceeds directory entry limit",
+            ));
+        }
+        if entry.file_type().is_file() && detect_format(entry.path()).is_ok() {
+            if paths.len() == 100 {
+                return Err(MemHiveError::msg(
+                    "recursive ingest exceeds 100 supported files",
+                ));
+            }
+            paths.push(entry.into_path());
+        }
+    }
+    Ok(paths)
 }
 
 fn extract_text_like(
     path: &Path,
     format: DocumentFormat,
     source_hash: &str,
+    bytes: Vec<u8>,
 ) -> Result<ExtractedDocument> {
-    let text = fs::read_to_string(path)?;
+    let text = String::from_utf8(bytes).map_err(|err| MemHiveError::msg(err.to_string()))?;
     let title = text
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -315,8 +524,8 @@ fn extract_text_like(
     })
 }
 
-fn extract_html(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
-    let html = fs::read_to_string(path)?;
+fn extract_html(path: &Path, source_hash: &str, bytes: Vec<u8>) -> Result<ExtractedDocument> {
+    let html = String::from_utf8(bytes).map_err(|err| MemHiveError::msg(err.to_string()))?;
     let text = strip_tags(&html);
     Ok(ExtractedDocument {
         source_path: path.display().to_string(),
@@ -333,12 +542,13 @@ fn extract_html(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
     })
 }
 
-fn extract_pdf(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
-    let text = pdf_extract::extract_text(path)
-        .map_err(|err| MemHiveError::msg(format!("malformed PDF: {err}")))?;
-    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.is_empty() {
-        return Ok(ExtractedDocument {
+fn extract_pdf(path: &Path, source_hash: &str, bytes: &[u8]) -> Result<ExtractedDocument> {
+    Ok(pdf_document(path, source_hash, &pdf::extract_pages(bytes)?))
+}
+
+fn pdf_document(path: &Path, source_hash: &str, pages: &[String]) -> ExtractedDocument {
+    if pages.iter().all(|page| page.trim().is_empty()) {
+        return ExtractedDocument {
             source_path: path.display().to_string(),
             source_hash: source_hash.to_string(),
             format: DocumentFormat::Pdf,
@@ -351,11 +561,11 @@ fn extract_pdf(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
             unsupported: Some(
                 "scanned or image-only PDF is unsupported; OCR is excluded".to_string(),
             ),
-        });
+        };
     }
     let mut sections = Vec::new();
     let mut warnings = Vec::new();
-    for (index, page) in text.split('\u{000c}').enumerate() {
+    for (index, page) in pages.iter().enumerate() {
         let content = page.trim();
         if content.is_empty() {
             warnings.push(format!(
@@ -370,14 +580,7 @@ fn extract_pdf(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
             location: format!("page {}", index + 1),
         });
     }
-    if sections.is_empty() {
-        sections.push(ExtractedSection {
-            heading: None,
-            content: trimmed,
-            location: "page 1".to_string(),
-        });
-    }
-    Ok(ExtractedDocument {
+    ExtractedDocument {
         source_path: path.display().to_string(),
         source_hash: source_hash.to_string(),
         format: DocumentFormat::Pdf,
@@ -394,13 +597,11 @@ fn extract_pdf(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
         sections,
         warnings,
         unsupported: None,
-    })
+    }
 }
 
-fn extract_docx(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
-    let file = fs::File::open(path)?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|err| MemHiveError::msg(format!("malformed DOCX: {err}")))?;
+fn extract_docx(path: &Path, source_hash: &str, bytes: &[u8]) -> Result<ExtractedDocument> {
+    let mut archive = office_archive(bytes)?;
     let mut xml = String::new();
     {
         let entry = archive.by_name("word/document.xml").map_err(|err| {
@@ -419,17 +620,23 @@ fn extract_docx(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
     let mut sections = Vec::new();
     let mut paragraph = String::new();
     let mut in_table = false;
+    let mut table_index = 0;
+    let mut paragraph_index = 0;
+    let mut cell = Vec::new();
     let mut table_row = Vec::new();
     let mut table_rows = Vec::new();
     for token in xml_tokens(&xml) {
         match token.as_str() {
-            "w:tbl" => in_table = true,
+            "w:tbl" => {
+                in_table = true;
+                table_index += 1;
+            }
             "/w:tbl" => {
                 if !table_rows.is_empty() {
                     sections.push(ExtractedSection {
                         heading: Some("table".to_string()),
                         content: table_rows.join("\n"),
-                        location: "docx-table".to_string(),
+                        location: format!("docx-table {table_index}"),
                     });
                 }
                 table_rows.clear();
@@ -441,20 +648,25 @@ fn extract_docx(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
                     table_rows.push(table_row.join(" | "));
                 }
             }
-            "/w:tc" => {}
+            "w:tc" => cell.clear(),
+            "/w:tc" => {
+                table_row.push(cell.join(" "));
+                cell.clear();
+            }
             "/w:p" => {
+                paragraph_index += 1;
                 let text = paragraph.trim().to_string();
                 paragraph.clear();
                 if text.is_empty() {
                     continue;
                 }
                 if in_table {
-                    table_row.push(text);
+                    cell.push(text);
                 } else {
                     sections.push(ExtractedSection {
                         heading: None,
                         content: text,
-                        location: "docx-paragraph".to_string(),
+                        location: format!("docx-paragraph {paragraph_index}"),
                     });
                 }
             }
@@ -475,48 +687,64 @@ fn extract_docx(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
     })
 }
 
-fn extract_xlsx(path: &Path, source_hash: &str) -> Result<ExtractedDocument> {
-    let mut workbook = open_workbook_auto(path)
+fn extract_xlsx(path: &Path, source_hash: &str, bytes: &[u8]) -> Result<ExtractedDocument> {
+    office_archive(bytes)?;
+    let mut workbook = Xlsx::new(Cursor::new(bytes))
         .map_err(|err| MemHiveError::msg(format!("malformed XLSX: {err}")))?;
     let mut sections = Vec::new();
-    let sheet_names = workbook.sheet_names().to_vec();
-    for name in sheet_names {
-        let range = workbook
-            .worksheet_range(&name)
-            .map_err(|err| MemHiveError::msg(format!("XLSX sheet {name}: {err}")))?;
-        let formulas = workbook.worksheet_formula(&name).ok();
-        let mut rows = Vec::new();
-        if let Some((start_row, start_col)) = range.start() {
-            for (row_idx, row) in range.rows().enumerate() {
-                let mut cells = Vec::new();
-                for (col_idx, cell) in row.iter().enumerate() {
-                    let row_number = start_row + row_idx as u32 + 1;
-                    let col_number = start_col + col_idx as u32 + 1;
-                    let location = format!("{}!{}", name, cell_ref(row_number, col_number));
-                    let formula = formulas.as_ref().and_then(|sheet| {
-                        sheet.get_value((start_row + row_idx as u32, start_col + col_idx as u32))
-                    });
-                    let value = cell_text(cell);
-                    let rendered = match formula {
-                        Some(formula) if !formula.is_empty() => {
-                            if value.is_empty() {
-                                format!("{location} formula={formula} cached=<unavailable>")
-                            } else {
-                                format!("{location} formula={formula} cached={value}")
-                            }
-                        }
-                        _ => format!("{location}={value}"),
-                    };
-                    cells.push(rendered);
+    let mut total = 0;
+    for name in workbook.sheet_names() {
+        let sheet_error = |err| MemHiveError::msg(format!("XLSX sheet {name}: {err}"));
+        let mut cells = BTreeMap::new();
+        {
+            let mut reader = workbook
+                .worksheet_cells_reader(&name)
+                .map_err(sheet_error)?;
+            while let Some(cell) = reader.next_cell().map_err(sheet_error)? {
+                let value = cell_text(cell.get_value());
+                if !value.is_empty() {
+                    cells.insert(cell.get_position(), (value, String::new()));
                 }
-                if cells.iter().any(|cell| !cell.ends_with('=')) {
-                    rows.push(cells.join(" ; "));
+                total += 1;
+                if total > 100_000 {
+                    return Err(MemHiveError::msg("XLSX exceeds cell limit"));
                 }
             }
         }
+        let mut reader = workbook
+            .worksheet_cells_reader(&name)
+            .map_err(sheet_error)?;
+        while let Some(cell) = reader.next_formula().map_err(sheet_error)? {
+            if !cell.get_value().is_empty() {
+                cells
+                    .entry(cell.get_position())
+                    .or_default()
+                    .1
+                    .clone_from(cell.get_value());
+            }
+        }
+        let mut rows = BTreeMap::<u32, Vec<String>>::new();
+        for ((row, col), (value, formula)) in cells {
+            let location = format!("{name}!{}", cell_ref(row + 1, col + 1));
+            let rendered = if formula.is_empty() {
+                format!("{location}={value}")
+            } else {
+                let cached = if value.is_empty() {
+                    "<unavailable>"
+                } else {
+                    &value
+                };
+                format!("{location} formula={formula} cached={cached}")
+            };
+            rows.entry(row).or_default().push(rendered);
+        }
         sections.push(ExtractedSection {
             heading: Some(name.clone()),
-            content: rows.join("\n"),
+            content: rows
+                .into_values()
+                .map(|cells| cells.join(" ; "))
+                .collect::<Vec<_>>()
+                .join("\n"),
             location: format!("sheet {name}"),
         });
     }
@@ -567,7 +795,6 @@ fn authorise_source(
         )));
     };
     let canonical = strip_verbatim(canonical);
-    let _ = knowledge_root;
     let allowed = [Some(project_dir), workspace]
         .into_iter()
         .flatten()
@@ -577,32 +804,44 @@ fn authorise_source(
         return Err(MemHiveError::PathEscape(canonical));
     }
     if let Ok(relative) = canonical.strip_prefix(knowledge_root) {
-        let _ = authorised_join(knowledge_root, relative);
+        authorised_join(knowledge_root, relative)?;
     }
     Ok(canonical)
 }
 
-fn cache_extraction(
-    knowledge_root: &Path,
-    project_id: &str,
-    extracted: &ExtractedDocument,
-) -> Result<()> {
-    let dir = cache_dir(knowledge_root, project_id);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.json", extracted.source_hash));
-    write_atomic(&path, &serde_json::to_string_pretty(extracted)?)?;
-    Ok(())
+fn authorised_cache_dir(knowledge_root: &Path, project_id: &str) -> Result<PathBuf> {
+    if project_id.is_empty()
+        || !project_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return Err(MemHiveError::PathEscape(PathBuf::from(project_id)));
+    }
+    authorised_join(
+        knowledge_root,
+        &PathBuf::from(".memhive/documents").join(project_id),
+    )
 }
 
-fn cache_dir(knowledge_root: &Path, project_id: &str) -> PathBuf {
-    knowledge_root
-        .join(".memhive")
-        .join("documents")
-        .join(project_id)
-}
-
-fn first_terms(text: &str) -> &str {
-    text.split_whitespace().next().unwrap_or("document")
+fn office_archive(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|err| MemHiveError::msg(format!("malformed Office archive: {err}")))?;
+    if archive.len() > 4096 {
+        return Err(MemHiveError::msg("Office archive exceeds entry limit"));
+    }
+    let mut total = 0_u64;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|err| MemHiveError::msg(err.to_string()))?;
+        total = total.saturating_add(entry.size());
+        if total > 64 * 1024 * 1024 {
+            return Err(MemHiveError::msg(
+                "Office archive exceeds decompressed size limit",
+            ));
+        }
+    }
+    Ok(archive)
 }
 
 fn strip_tags(html: &str) -> String {
@@ -661,17 +900,18 @@ fn xml_tokens(xml: &str) -> Vec<String> {
     tokens
 }
 
-fn cell_text(cell: &Data) -> String {
+fn cell_text(cell: &DataRef<'_>) -> String {
     match cell {
-        Data::Empty => String::new(),
-        Data::String(value) => value.clone(),
-        Data::Float(value) => value.to_string(),
-        Data::Int(value) => value.to_string(),
-        Data::Bool(value) => value.to_string(),
-        Data::DateTime(value) => value.to_string(),
-        Data::DateTimeIso(value) => value.clone(),
-        Data::DurationIso(value) => value.clone(),
-        Data::Error(value) => format!("error:{value:?}"),
+        DataRef::Empty => String::new(),
+        DataRef::String(value) => value.clone(),
+        DataRef::SharedString(value) => (*value).to_string(),
+        DataRef::Float(value) => value.to_string(),
+        DataRef::Int(value) => value.to_string(),
+        DataRef::Bool(value) => value.to_string(),
+        DataRef::DateTime(value) => value.to_string(),
+        DataRef::DateTimeIso(value) => value.clone(),
+        DataRef::DurationIso(value) => value.clone(),
+        DataRef::Error(value) => format!("error:{value:?}"),
     }
 }
 
@@ -735,7 +975,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("scan.pdf");
         fs::write(&path, minimal_pdf("")).unwrap();
-        let extracted = extract(&path).unwrap();
+        let pages = pdf::read_pages(&read_source(&path).unwrap()).unwrap();
+        let extracted = pdf_document(&path, &hash_file(&path).unwrap(), &pages);
         assert!(extracted.unsupported.is_some());
     }
 
@@ -744,7 +985,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("digital.pdf");
         fs::write(&path, minimal_pdf("Hello MemHive")).unwrap();
-        let extracted = extract(&path).unwrap();
+        let pages = pdf::read_pages(&read_source(&path).unwrap()).unwrap();
+        let extracted = pdf_document(&path, &hash_file(&path).unwrap(), &pages);
         assert!(extracted.unsupported.is_none());
         assert!(extracted
             .sections
@@ -757,7 +999,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.pdf");
         fs::write(&path, b"not a pdf").unwrap();
-        assert!(extract(&path).is_err());
+        assert!(pdf::read_pages(&read_source(&path).unwrap()).is_err());
     }
 
     #[test]
@@ -849,10 +1091,57 @@ mod tests {
         ingest(dir.path(), "mh-one", &first, None, &source).unwrap();
         let again = ingest(dir.path(), "mh-one", &first, None, &source).unwrap();
         assert!(again.summary.contains("duplicate hash"));
-        let other = cache_dir(dir.path(), "mh-two");
+        let other = authorised_cache_dir(dir.path(), "mh-two").unwrap();
         assert!(!other.exists() || fs::read_dir(other).unwrap().next().is_none());
         let leaked = ingest(dir.path(), "mh-two", &second, None, &source);
         assert!(leaked.is_err());
+    }
+
+    #[test]
+    fn reingest_replaces_the_old_search_entry_and_dry_run_preserves_it() {
+        let root = tempfile::tempdir().unwrap();
+        let project =
+            initialise_project(root.path(), Path::new("projects/mh-test"), "Example").unwrap();
+        let source = project.join("notes.txt");
+        fs::write(&source, "oldtelemetry").unwrap();
+        let first = ingest(root.path(), "mh-test", &project, None, &source).unwrap();
+        assert_eq!(
+            memhive_search::search(root.path(), "mh-test", "oldtelemetry", 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(&source, "newtelemetry").unwrap();
+        let preview = ingest_with_options(
+            root.path(),
+            "mh-test",
+            &project,
+            None,
+            &source,
+            ChallengeMode::Balanced,
+            true,
+        )
+        .unwrap();
+        assert_eq!(first.document_id, preview.document_id);
+        assert!(
+            source_status(root.path(), "mh-test", &project, None, &first.document_id)
+                .unwrap()
+                .contains("source changed")
+        );
+        assert!(
+            memhive_search::search(root.path(), "mh-test", "newtelemetry", 5)
+                .unwrap()
+                .is_empty()
+        );
+        ingest(root.path(), "mh-test", &project, None, &source).unwrap();
+        assert!(
+            memhive_search::search(root.path(), "mh-test", "oldtelemetry", 5)
+                .unwrap()
+                .is_empty()
+        );
+        let hits = memhive_search::search(root.path(), "mh-test", "newtelemetry", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "UnverifiedExtraction");
     }
 
     fn minimal_pdf(text: &str) -> Vec<u8> {

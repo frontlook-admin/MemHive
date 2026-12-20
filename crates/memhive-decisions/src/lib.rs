@@ -1,8 +1,9 @@
 //! Decision schema, lifecycle, supersession, and challenge.
 
 use memhive_core::{ChallengeMode, DecisionStatus, MemHiveError, Result};
-use memhive_parser::{parse_markdown, ParsedRecord};
-use memhive_storage::{list_markdown, write_markdown};
+use memhive_parser::{parse_markdown, set_front_matter_fields, set_status, ParsedRecord};
+use memhive_storage::{authorised_join, list_markdown, lock_project, write_markdown};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,9 +12,11 @@ pub struct DecisionRecord {
     pub path: PathBuf,
     pub id: Option<String>,
     pub title: Option<String>,
+    pub topic: Option<String>,
     pub status: Option<DecisionStatus>,
     pub accepted_at: Option<String>,
     pub accepted_by: Option<String>,
+    pub approval_evidence: Vec<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Option<String>,
     pub related_requirements: Vec<String>,
@@ -48,7 +51,7 @@ pub fn parse_decision(path: &Path, text: &str) -> DecisionRecord {
 }
 
 pub fn load_decisions(project_dir: &Path) -> Result<Vec<DecisionRecord>> {
-    let dir = project_dir.join("decisions");
+    let dir = authorised_join(project_dir, Path::new("decisions"))?;
     let mut records = Vec::new();
     if !dir.exists() {
         return Ok(records);
@@ -102,148 +105,369 @@ pub fn create_successor(
     successor_id: &str,
     successor_body: &str,
 ) -> Result<PathBuf> {
-    let previous_text = fs::read_to_string(previous_path)?;
-    let previous = parse_decision(previous_path, &previous_text);
+    let _lock = lock_project(project_dir)?;
+    let previous_path = decision_path(project_dir, previous_path)?;
+    let previous_text = fs::read_to_string(&previous_path)?;
+    let previous = parse_decision(&previous_path, &previous_text);
     let previous_id = previous
         .id
-        .clone()
-        .ok_or_else(|| MemHiveError::msg("predecessor decision is missing an id"))?;
+        .as_deref()
+        .filter(|id| valid_id(id))
+        .ok_or_else(|| {
+            MemHiveError::Validation("predecessor decision needs a stable id".to_string())
+        })?;
     if previous.status != Some(DecisionStatus::Accepted) {
         return Err(MemHiveError::Validation(
-            "only an accepted decision can be superseded".to_string(),
+            "only an accepted decision can have a proposed successor".to_string(),
         ));
     }
-    validate_transition(DecisionStatus::Accepted, DecisionStatus::Superseded)?;
-    if successor_id.is_empty()
-        || successor_id.contains("..")
-        || successor_id.contains('/')
-        || successor_id.contains('\\')
-    {
+    if !valid_id(successor_id) {
         return Err(MemHiveError::PathEscape(PathBuf::from(successor_id)));
     }
-    let successor_path = memhive_storage::authorised_join(
+    let successor_path = authorised_join(
         project_dir,
-        Path::new("decisions")
-            .join(format!("{successor_id}.md"))
-            .as_path(),
+        &Path::new("decisions").join(format!("{successor_id}.md")),
     )?;
-    if successor_path.exists() {
-        return Err(MemHiveError::msg(format!(
-            "successor already exists: {}",
-            successor_path.display()
+    if successor_path.exists()
+        || load_decisions(project_dir)?
+            .iter()
+            .any(|record| record.id.as_deref() == Some(successor_id))
+    {
+        return Err(MemHiveError::Validation(format!(
+            "successor already exists: {successor_id}"
         )));
     }
-    let successor = force_proposed_successor(
+    let supersedes = format!("[{previous_id}]");
+    let successor = set_front_matter_fields(
         successor_body,
-        successor_id,
-        std::slice::from_ref(&previous_id),
+        &[
+            ("id", successor_id),
+            ("status", "Proposed"),
+            ("supersedes", &supersedes),
+            ("superseded_by", "null"),
+            ("accepted_at", "null"),
+            ("accepted_by", "null"),
+            ("approval_evidence", "null"),
+        ],
     );
     write_markdown(&successor_path, &successor)?;
-    let updated_previous = mark_superseded(&previous_text, successor_id);
-    write_markdown(previous_path, &updated_previous)?;
-    let topic = previous
-        .title
-        .clone()
-        .unwrap_or_else(|| previous_id.clone());
-    update_current_after_governance(project_dir, &topic, &successor_path)?;
     Ok(successor_path)
 }
 
 pub fn apply_transition(path: &Path, to: DecisionStatus) -> Result<()> {
-    let text = fs::read_to_string(path)?;
-    let parsed = parse_markdown(&text);
-    let from = parsed.decision_status.ok_or_else(|| {
+    let project_dir = path
+        .ancestors()
+        .skip(1)
+        .find(|part| part.file_name().is_some_and(|name| name == "decisions"))
+        .and_then(Path::parent)
+        .ok_or_else(|| MemHiveError::PathEscape(path.to_path_buf()))?;
+    let _lock = lock_project(project_dir)?;
+    let path = decision_path(project_dir, path)?;
+    let text = fs::read_to_string(&path)?;
+    let record = parse_decision(&path, &text);
+    let from = record.status.ok_or_else(|| {
         MemHiveError::Validation("decision status is missing; transition refused".to_string())
     })?;
     validate_transition(from, to)?;
+    if to == DecisionStatus::Superseded {
+        return Err(MemHiveError::Validation(
+            "accept an approved successor to supersede this decision".to_string(),
+        ));
+    }
+    if !matches!(to, DecisionStatus::Accepted | DecisionStatus::Deprecated) {
+        return write_markdown(&path, &set_status(&text, to.as_str()));
+    }
+
+    let mut changes = vec![(
+        path.clone(),
+        Some(text.clone()),
+        set_status(&text, to.as_str()),
+    )];
+    let mut removed = Vec::new();
+    let mut predecessors = Vec::new();
     if to == DecisionStatus::Accepted {
-        let accepted_by = parsed
-            .front_matter
-            .as_ref()
-            .and_then(|matter| matter.get("accepted_by"));
-        let accepted_at = parsed
-            .front_matter
-            .as_ref()
-            .and_then(|matter| matter.get("accepted_at"));
-        let accepted_by_ok = accepted_by.is_some_and(|value| !value.trim().is_empty());
-        let accepted_at_ok = accepted_at.is_some_and(is_iso_date);
-        if !accepted_by_ok || !accepted_at_ok {
+        let id = record
+            .id
+            .as_deref()
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| {
+                MemHiveError::Validation("acceptance requires a stable decision id".to_string())
+            })?;
+        if !record.accepted_by.as_deref().is_some_and(known)
+            || !record.accepted_at.as_deref().is_some_and(is_iso_date)
+            || !record.approval_evidence.iter().any(|item| known(item))
+        {
             return Err(MemHiveError::Validation(
-                "acceptance requires accepted_by and accepted_at evidence".to_string(),
+                "acceptance requires accepted_by, a valid accepted_at date, and approval_evidence"
+                    .to_string(),
             ));
         }
+        let decisions = load_decisions(project_dir)?;
+        unique_decision(&decisions, id)?;
+        for predecessor in &record.supersedes {
+            let previous = unique_decision(&decisions, predecessor)?;
+            if previous.status != Some(DecisionStatus::Accepted) {
+                return Err(MemHiveError::Validation(format!(
+                    "predecessor is not accepted: {predecessor}"
+                )));
+            }
+            if !removed.contains(&previous.path) {
+                let old = fs::read_to_string(&previous.path)?;
+                let updated = set_front_matter_fields(
+                    &set_status(&old, DecisionStatus::Superseded.as_str()),
+                    &[("superseded_by", id)],
+                );
+                changes.push((previous.path.clone(), Some(old), updated));
+                removed.push(previous.path.clone());
+                predecessors.push(previous.clone());
+            }
+        }
+        if decisions.iter().any(|other| {
+            other.status == Some(DecisionStatus::Accepted)
+                && topic(other).eq_ignore_ascii_case(topic(&record))
+                && !removed.contains(&other.path)
+        }) {
+            return Err(MemHiveError::Validation(
+                "another accepted decision governs this topic; name it in supersedes".to_string(),
+            ));
+        }
+        removed.push(path.clone());
+    } else {
+        removed.push(path.clone());
     }
-    let updated = replace_status(&text, to);
-    write_markdown(path, &updated)?;
-    if matches!(to, DecisionStatus::Accepted | DecisionStatus::Superseded) {
-        if let Some(project_dir) = path.parent().and_then(Path::parent) {
-            let topic = parsed
-                .title
-                .clone()
-                .or(parsed.id.clone())
-                .unwrap_or_else(|| "decision".to_string());
-            update_current_after_governance(project_dir, &topic, path)?;
+    changes.extend(plan_updates(project_dir, &record, to, &predecessors)?);
+    let current_path = authorised_join(project_dir, Path::new("CURRENT.md"))?;
+    let current = match fs::read_to_string(&current_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let updated_current = update_current(
+        current.as_deref().unwrap_or("# Current\n"),
+        project_dir,
+        &removed,
+        (to == DecisionStatus::Accepted).then_some(&record),
+    );
+    if current.as_deref() != Some(&updated_current) {
+        changes.push((current_path, current, updated_current));
+    }
+    for (index, (path, _, updated)) in changes.iter().enumerate() {
+        if let Err(err) = write_markdown(path, updated) {
+            for (path, old, _) in changes[..index].iter().rev() {
+                let restored = if let Some(old) = old {
+                    memhive_storage::write_atomic(path, old)
+                } else {
+                    fs::remove_file(path).map_err(Into::into)
+                };
+                if let Err(rollback) = restored {
+                    return Err(MemHiveError::msg(format!(
+                        "{err}; rollback failed for {}: {rollback}",
+                        path.display()
+                    )));
+                }
+            }
+            return Err(err);
         }
     }
     Ok(())
+}
+
+type RecordChange = (PathBuf, Option<String>, String);
+
+fn plan_updates(
+    project_dir: &Path,
+    decision: &DecisionRecord,
+    to: DecisionStatus,
+    predecessors: &[DecisionRecord],
+) -> Result<Vec<RecordChange>> {
+    let id = decision
+        .id
+        .as_deref()
+        .or_else(|| decision.path.file_stem()?.to_str());
+    let Some(id) = id.filter(|id| valid_id(id)) else {
+        return Ok(Vec::new());
+    };
+    let retired: BTreeSet<_> = if to == DecisionStatus::Deprecated {
+        BTreeSet::from([id])
+    } else {
+        predecessors
+            .iter()
+            .filter_map(|record| record.id.as_deref())
+            .collect()
+    };
+    let related: BTreeSet<_> = std::iter::once(decision)
+        .chain(predecessors)
+        .flat_map(|record| {
+            record
+                .related_tasks
+                .iter()
+                .chain(&record.related_requirements)
+        })
+        .map(String::as_str)
+        .collect();
+    let review = if to == DecisionStatus::Deprecated {
+        format!("Review deprecated decision {id}")
+    } else if retired.is_empty() {
+        format!("Review accepted decision {id}")
+    } else {
+        format!(
+            "Review decision {id} replacing {}",
+            retired.iter().copied().collect::<Vec<_>>().join(" and ")
+        )
+    };
+
+    let mut plans = Vec::new();
+    for folder in ["planning", "requirements"] {
+        let dir = authorised_join(project_dir, Path::new(folder))?;
+        for relative in list_markdown(&dir)? {
+            let path = dir.join(relative);
+            let text = fs::read_to_string(&path)?;
+            let parsed = parse_markdown(&text);
+            let Some(matter) = parsed.front_matter else {
+                continue;
+            };
+            let links = matter.list("related_decisions");
+            let direct = parsed.id.as_deref().is_some_and(|id| related.contains(id))
+                || links
+                    .iter()
+                    .any(|link| retired.contains(link.as_str()) || link == id);
+            plans.push((path, text, parsed.id, matter, links, direct));
+        }
+    }
+    let affected: BTreeSet<_> = plans
+        .iter()
+        .filter(|(_, _, _, _, _, direct)| *direct)
+        .filter_map(|(_, _, record_id, _, _, _)| record_id.clone())
+        .collect();
+    let mut related_ids = affected.clone();
+    for (_, _, _, matter, _, direct) in &plans {
+        if *direct {
+            related_ids.extend(matter.list("related_tasks"));
+            related_ids.extend(matter.list("related_requirements"));
+        }
+    }
+    let mut changes = Vec::new();
+    for (path, text, record_id, matter, mut links, direct) in plans {
+        let connected = record_id.is_some_and(|id| related_ids.contains(&id))
+            || matter
+                .list("related_tasks")
+                .into_iter()
+                .chain(matter.list("related_requirements"))
+                .any(|id| affected.contains(&id));
+        if !direct && !connected {
+            continue;
+        }
+        let mut reviews = matter.list("pending_decision_reviews");
+        if !reviews.contains(&review) {
+            reviews.push(review.clone());
+        }
+        let reviews = serde_json::to_string(&reviews)?;
+        let mut fields = vec![("pending_decision_reviews", reviews.as_str())];
+        if matter.get("verification_fingerprint").is_some() {
+            fields.push(("verification_invalidated_by", &review));
+        }
+        if direct {
+            links.retain(|link| !retired.contains(link.as_str()));
+            if to == DecisionStatus::Accepted && !links.iter().any(|link| link == id) {
+                links.push(id.to_string());
+            }
+        }
+        let links = serde_json::to_string(&links)?;
+        if direct {
+            fields.push(("related_decisions", &links));
+        }
+        let updated = set_front_matter_fields(&text, &fields);
+        changes.push((path, Some(text), updated));
+    }
+    Ok(changes)
+}
+
+fn decision_path(project_dir: &Path, path: &Path) -> Result<PathBuf> {
+    let dir = authorised_join(project_dir, Path::new("decisions"))?;
+    let relative = path
+        .strip_prefix(&dir)
+        .map_err(|_| MemHiveError::PathEscape(path.to_path_buf()))?;
+    authorised_join(&dir, relative)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
 pub fn find_decision(project_dir: &Path, id: &str) -> Result<PathBuf> {
-    if id.contains("..") || id.contains('/') || id.contains('\\') {
-        return Err(MemHiveError::PathEscape(PathBuf::from(id)));
-    }
-    let direct = memhive_storage::authorised_join(
-        project_dir,
-        Path::new("decisions").join(format!("{id}.md")).as_path(),
-    )?;
-    if direct.exists() {
-        return Ok(direct);
-    }
-    for record in load_decisions(project_dir)? {
-        if record.id.as_deref() == Some(id) {
-            return Ok(record.path);
-        }
-    }
-    Err(MemHiveError::msg(format!("unknown decision: {id}")))
+    Ok(unique_decision(&load_decisions(project_dir)?, id)?
+        .path
+        .clone())
 }
 
-pub fn update_current_after_governance(
-    project_dir: &Path,
-    topic: &str,
-    record: &Path,
-) -> Result<()> {
-    let current_path = project_dir.join("CURRENT.md");
-    let current = if current_path.exists() {
-        fs::read_to_string(&current_path)?
-    } else {
-        "# Current\n".to_string()
-    };
-    let relative = record
-        .strip_prefix(project_dir)
-        .unwrap_or(record)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let line = format!("- {topic}: [{relative}]({relative})");
-    let topic_prefix = format!("- {topic}:");
-    let mut replaced = false;
-    let mut lines: Vec<String> = current
-        .lines()
-        .map(|existing| {
-            if existing.trim_start().starts_with(&topic_prefix) {
-                replaced = true;
-                line.clone()
-            } else {
-                existing.to_string()
-            }
-        })
-        .collect();
-    if !replaced {
-        lines.push(line);
+fn unique_decision<'a>(records: &'a [DecisionRecord], id: &str) -> Result<&'a DecisionRecord> {
+    if !valid_id(id) {
+        return Err(MemHiveError::PathEscape(PathBuf::from(id)));
     }
-    let mut updated = lines.join("\n");
-    updated.push('\n');
-    write_markdown(&current_path, &updated)?;
-    Ok(())
+    let mut matches = records.iter().filter(|record| {
+        record.id.as_deref() == Some(id)
+            || (record.id.is_none() && record.path.file_stem().is_some_and(|name| name == id))
+    });
+    let record = matches
+        .next()
+        .ok_or_else(|| MemHiveError::msg(format!("unknown decision: {id}")))?;
+    if matches.next().is_some() {
+        return Err(MemHiveError::Validation(format!(
+            "ambiguous decision id: {id}"
+        )));
+    }
+    Ok(record)
+}
+
+fn topic(record: &DecisionRecord) -> &str {
+    record
+        .topic
+        .as_deref()
+        .or(record.title.as_deref())
+        .or(record.id.as_deref())
+        .unwrap_or("decision")
+}
+
+fn update_current(
+    current: &str,
+    project_dir: &Path,
+    removed: &[PathBuf],
+    accepted: Option<&DecisionRecord>,
+) -> String {
+    let relative = |path: &Path| {
+        path.strip_prefix(project_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let removed: Vec<_> = removed.iter().map(|path| relative(path)).collect();
+    let mut updated = String::new();
+    for line in current.split_inclusive('\n') {
+        let parsed = parse_markdown(line);
+        let remove = parsed.links.iter().any(|link| {
+            let link = link
+                .split('#')
+                .next()
+                .unwrap_or(link)
+                .trim_start_matches("./")
+                .replace('\\', "/");
+            removed.contains(&link)
+        });
+        if !remove {
+            updated.push_str(line);
+        }
+    }
+    if let Some(record) = accepted {
+        let path = relative(&record.path);
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!("- {}: [{path}]({path})\n", topic(record)));
+    }
+    updated
 }
 
 pub fn challenge(
@@ -252,22 +476,21 @@ pub fn challenge(
     mode: ChallengeMode,
     authorised_revision: bool,
 ) -> Result<ChallengeResult> {
-    let decisions = load_decisions(project_dir)?;
+    let decisions: Vec<_> = load_decisions(project_dir)?
+        .into_iter()
+        .filter(|record| record.status == Some(DecisionStatus::Accepted))
+        .collect();
     if decisions.is_empty() {
         return Ok(ChallengeResult {
             class: ConflictClass::InsufficientEvidence,
             mode,
             records: Vec::new(),
-            summary: "insufficient evidence: no decision records".to_string(),
+            summary: "insufficient evidence: no accepted decision records".to_string(),
             questions: Vec::new(),
         });
     }
     if authorised_revision {
-        let records = decisions
-            .iter()
-            .filter(|item| item.status == Some(DecisionStatus::Accepted))
-            .map(|item| item.path.clone())
-            .collect();
+        let records = decisions.iter().map(|item| item.path.clone()).collect();
         return Ok(ChallengeResult {
             class: ConflictClass::IntentionalRevision,
             mode,
@@ -284,11 +507,10 @@ pub fn challenge(
     let mut notes = Vec::new();
 
     for decision in &decisions {
-        if decision.status != Some(DecisionStatus::Accepted) {
-            continue;
-        }
         let title = decision.title.clone().unwrap_or_default();
-        let title_hit = !title.is_empty() && proposal_lower.contains(&title.to_ascii_lowercase());
+        let title_hit = [title.as_str(), topic(decision)]
+            .into_iter()
+            .any(|term| !term.is_empty() && proposal_lower.contains(&term.to_ascii_lowercase()));
         let rejected_hit = decision.rejected_alternatives.iter().any(|alt| {
             let needle = alt.to_ascii_lowercase();
             !needle.is_empty() && proposal_lower.contains(&needle)
@@ -310,7 +532,9 @@ pub fn challenge(
                 );
             }
         } else if title_hit && reversal {
-            class = ConflictClass::PotentialConflict;
+            if class != ConflictClass::HardConflict {
+                class = ConflictClass::PotentialConflict;
+            }
             records.push(decision.path.clone());
             notes.push(format!(
                 "proposal may reverse accepted decision {}",
@@ -340,6 +564,7 @@ pub fn challenge(
     }
     records.sort();
     records.dedup();
+    questions.dedup();
     Ok(ChallengeResult {
         class,
         mode,
@@ -350,31 +575,95 @@ pub fn challenge(
 }
 
 pub fn why(project_dir: &Path, query: &str) -> Result<String> {
-    let decisions = load_decisions(project_dir)?;
-    let needle = query.to_ascii_lowercase();
-    let mut lines = Vec::new();
-    for decision in decisions {
-        let hay = format!(
-            "{} {} {}",
-            decision.id.clone().unwrap_or_default(),
-            decision.title.clone().unwrap_or_default(),
-            decision.body
+    let mut decisions = load_decisions(project_dir)?;
+    let current = authorised_join(project_dir, Path::new("CURRENT.md"))?;
+    let current_links = if current.exists() {
+        parse_markdown(&fs::read_to_string(current)?).links
+    } else {
+        Vec::new()
+    };
+    decisions.sort_by_key(|decision| {
+        let relative = decision
+            .path
+            .strip_prefix(project_dir)
+            .unwrap_or(&decision.path);
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let is_current = decision.status == Some(DecisionStatus::Accepted)
+            && current_links
+                .iter()
+                .any(|link| link.trim_start_matches("./") == relative);
+        (
+            !is_current,
+            decision.status != Some(DecisionStatus::Accepted),
         )
-        .to_ascii_lowercase();
-        if needle.is_empty() || hay.contains(&needle) {
+    });
+    let needle = query.trim().to_ascii_lowercase();
+    let terms: Vec<_> = needle
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '-')
+        .filter(|term| {
+            !term.is_empty()
+                && !matches!(
+                    *term,
+                    "why"
+                        | "how"
+                        | "did"
+                        | "do"
+                        | "we"
+                        | "the"
+                        | "is"
+                        | "was"
+                        | "choose"
+                        | "chosen"
+                        | "select"
+                        | "decision"
+                        | "decisions"
+                        | "history"
+                        | "timeline"
+                        | "about"
+                )
+        })
+        .collect();
+    let mut lines = Vec::new();
+    for decision in decisions
+        .into_iter()
+        .filter(|decision| {
+            let hay = format!(
+                "{} {} {} {}",
+                decision.id.as_deref().unwrap_or_default(),
+                decision.title.as_deref().unwrap_or_default(),
+                decision.topic.as_deref().unwrap_or_default(),
+                decision.body
+            )
+            .to_ascii_lowercase();
+            hay.contains(&needle) || terms.iter().all(|term| hay.contains(term))
+        })
+        .take(8)
+    {
+        let rationale = ["Reasoning", "Rejection Reasons", "Decision", "Context"]
+            .into_iter()
+            .filter_map(|heading| {
+                let text = section_lines(&decision.body, heading).join(" ");
+                (!text.is_empty()).then_some(text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let evidence = if rationale.is_empty() {
+            first_paragraph(&decision.body)
+        } else {
+            rationale
+        };
+        lines.push(format!(
+            "{} {} {:?}\n{}",
+            decision.path.display(),
+            decision.id.unwrap_or_else(|| "-".to_string()),
+            decision.status,
+            evidence.chars().take(800).collect::<String>()
+        ));
+        if !decision.rejected_alternatives.is_empty() {
             lines.push(format!(
-                "{} {} {:?}\n{}",
-                decision.path.display(),
-                decision.id.unwrap_or_else(|| "-".to_string()),
-                decision.status,
-                first_paragraph(&decision.body)
+                "rejected: {}",
+                decision.rejected_alternatives.join("; ")
             ));
-            if !decision.rejected_alternatives.is_empty() {
-                lines.push(format!(
-                    "rejected: {}",
-                    decision.rejected_alternatives.join("; ")
-                ));
-            }
         }
     }
     if lines.is_empty() {
@@ -390,6 +679,9 @@ fn decision_from_parsed(path: &Path, parsed: &ParsedRecord, text: &str) -> Decis
         path: path.to_path_buf(),
         id: parsed.id.clone(),
         title: parsed.title.clone(),
+        topic: matter
+            .and_then(|item| item.get("topic"))
+            .map(str::to_string),
         status: parsed.decision_status.or_else(|| {
             parsed.status.and_then(|status| match status {
                 memhive_core::RecordStatus::Proposed => Some(DecisionStatus::Proposed),
@@ -401,6 +693,13 @@ fn decision_from_parsed(path: &Path, parsed: &ParsedRecord, text: &str) -> Decis
         }),
         accepted_at: matter.and_then(|item| item.get("accepted_at").map(str::to_string)),
         accepted_by: matter.and_then(|item| item.get("accepted_by").map(str::to_string)),
+        approval_evidence: matter
+            .map(|matter| {
+                let mut evidence = matter.list("approval_evidence");
+                evidence.extend(matter.get("approval_evidence").map(str::to_string));
+                evidence
+            })
+            .unwrap_or_default(),
         supersedes: matter
             .map(|item| item.list("supersedes"))
             .unwrap_or_default(),
@@ -415,7 +714,7 @@ fn decision_from_parsed(path: &Path, parsed: &ParsedRecord, text: &str) -> Decis
             .map(|item| item.list("related_decisions"))
             .unwrap_or_default(),
         rejected_alternatives: rejected_alternatives(text),
-        assumptions: section_bullets(text, "Assumptions"),
+        assumptions: section_lines(text, "Assumptions"),
         body: parsed.body.clone(),
     }
 }
@@ -457,18 +756,17 @@ fn rejected_alternatives(text: &str) -> Vec<String> {
     found
 }
 
-fn section_bullets(text: &str, heading: &str) -> Vec<String> {
+fn section_lines(text: &str, heading: &str) -> Vec<String> {
     let mut capture = false;
     let mut items = Vec::new();
     for line in text.lines() {
-        if line.starts_with("## ") {
-            capture = line.trim() == format!("## {heading}");
+        if let Some(title) = line.strip_prefix("## ") {
+            capture = title.trim().eq_ignore_ascii_case(heading);
             continue;
         }
-        if capture {
-            if let Some(item) = line.trim().strip_prefix("- ") {
-                items.push(item.to_string());
-            }
+        let line = line.trim();
+        if capture && !line.is_empty() {
+            items.push(line.trim_start_matches("- ").to_string());
         }
     }
     items
@@ -482,93 +780,48 @@ fn normalize_record(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn force_proposed_successor(body: &str, id: &str, supersedes: &[String]) -> String {
-    let parsed = parse_markdown(body);
-    let title = parsed.title.unwrap_or_else(|| id.to_string());
-    let supersede_list = if supersedes.is_empty() {
-        "[]".to_string()
-    } else {
-        format!("[{}]", supersedes.join(", "))
-    };
-    format!(
-        "---\nid: {id}\ntitle: {title}\nstatus: proposed\nsupersedes: {supersede_list}\nsuperseded_by: null\n---\n\n{}",
-        parsed.body.trim_start()
-    )
+fn known(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "unknown" | "pending" | "none" | "n/a"
+        )
 }
 
 fn is_iso_date(value: &str) -> bool {
-    let value = value.trim();
-    value.len() == 10
-        && value.as_bytes()[4] == b'-'
-        && value.as_bytes()[7] == b'-'
-        && value.chars().enumerate().all(|(index, ch)| {
-            if index == 4 || index == 7 {
-                ch == '-'
-            } else {
-                ch.is_ascii_digit()
-            }
-        })
-}
-
-fn mark_superseded(text: &str, successor_id: &str) -> String {
-    let mut updated = replace_status(text, DecisionStatus::Superseded);
-    if updated.contains("superseded_by:") {
-        updated = updated
-            .lines()
-            .map(|line| {
-                if line.trim_start().starts_with("superseded_by:") {
-                    format!("superseded_by: {successor_id}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.ends_with('\n') {
-            updated.push('\n');
+    let parts: Vec<_> = value.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts
+            .iter()
+            .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return false;
+    }
+    let year: u32 = parts[0].parse().unwrap_or(0);
+    let month: u32 = parts[1].parse().unwrap_or(0);
+    let day: u32 = parts[2].parse().unwrap_or(0);
+    let days = match month {
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
         }
-        updated
-    } else if updated.trim_start().starts_with("---") {
-        updated.replacen("---\n", &format!("---\nsuperseded_by: {successor_id}\n"), 1)
-    } else {
-        format!("Status: Superseded\nsuperseded_by: {successor_id}\n\n{updated}")
-    }
-}
-
-fn replace_status(text: &str, status: DecisionStatus) -> String {
-    let mut replaced = false;
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(|line| {
-            if !replaced && line.trim_start().starts_with("status:") {
-                replaced = true;
-                format!("status: {}", status.as_str().to_ascii_lowercase())
-            } else if !replaced && (line.starts_with("Status:") || line.starts_with("**Status:**"))
-            {
-                replaced = true;
-                format!("Status: {}", status.as_str())
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    if !replaced {
-        lines.insert(0, format!("Status: {}", status.as_str()));
-    }
-    let mut out = lines.join("\n");
-    if text.ends_with('\n') {
-        out.push('\n');
-    }
-    out
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    year > 0 && (1..=days).contains(&day)
 }
 
 fn conflicting_current_governors(project_dir: &Path) -> Result<Option<String>> {
-    let current = project_dir.join("CURRENT.md");
+    let current = authorised_join(project_dir, Path::new("CURRENT.md"))?;
     if !current.exists() {
         return Ok(None);
     }
     let text = fs::read_to_string(current)?;
-    let parsed = parse_markdown(&text);
     let mut topics = std::collections::BTreeMap::<String, usize>::new();
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("- ") {
@@ -582,7 +835,6 @@ fn conflicting_current_governors(project_dir: &Path) -> Result<Option<String>> {
             "CURRENT.md lists conflicting governors for the same topic".to_string(),
         ));
     }
-    let _ = parsed;
     Ok(None)
 }
 
@@ -638,13 +890,29 @@ mod tests {
     }
 
     #[test]
-    fn successor_supersedes_predecessor() {
+    fn successor_supersedes_predecessor_only_after_approval() {
         let dir = tempfile::tempdir().unwrap();
         initialise_root(dir.path()).unwrap();
         let project =
             initialise_project(dir.path(), Path::new("projects/mh-test"), "Example").unwrap();
         let previous = project.join("decisions").join("DEC-0001.md");
         fs::write(&previous, accepted_decision()).unwrap();
+        let requirement = project.join("requirements/REQ-1.md");
+        let requirement_text =
+            "---\nid: REQ-1\nstatus: Accepted\nrelated_decisions: [DEC-0001]\n---\n# Keep data\n";
+        fs::write(&requirement, requirement_text).unwrap();
+        let linked = project.join("planning/TASK-1.md");
+        let linked_text = "---\nid: TASK-1\nstatus: Completed\nrelated_requirements: [REQ-1]\nverification_fingerprint: v1:original\n---\n# Store data\n";
+        fs::write(&linked, linked_text).unwrap();
+        let unrelated = project.join("planning/TASK-2.md");
+        let unrelated_text = "---\nid: TASK-2\nstatus: Ready\n---\n# Update readme\n";
+        fs::write(&unrelated, unrelated_text).unwrap();
+        let current = project.join("CURRENT.md");
+        fs::write(
+            &current,
+            "# Current\n\n- Database: [SQLite](./decisions/DEC-0001.md)\n",
+        )
+        .unwrap();
         let successor = create_successor(
             &project,
             &previous,
@@ -652,11 +920,59 @@ mod tests {
             "# Database Selection\n\nUse SQLite with WAL.\n",
         )
         .unwrap();
+        assert_eq!(fs::read_to_string(&previous).unwrap(), accepted_decision());
+        assert_eq!(fs::read_to_string(&requirement).unwrap(), requirement_text);
+        assert_eq!(fs::read_to_string(&linked).unwrap(), linked_text);
+        assert!(fs::read_to_string(&current)
+            .unwrap()
+            .contains("DEC-0001.md"));
+        assert_eq!(
+            parse_decision(&successor, &fs::read_to_string(&successor).unwrap()).status,
+            Some(DecisionStatus::Proposed)
+        );
+        apply_transition(&successor, DecisionStatus::UnderReview).unwrap();
+        assert!(apply_transition(&successor, DecisionStatus::Accepted).is_err());
+        let reviewed = fs::read_to_string(&successor).unwrap();
+        fs::write(
+            &successor,
+            set_front_matter_fields(
+                &reviewed,
+                &[
+                    ("accepted_by", "user"),
+                    ("accepted_at", "2026-12-20"),
+                    ("approval_evidence", "Review 42"),
+                ],
+            ),
+        )
+        .unwrap();
+        apply_transition(&successor, DecisionStatus::Accepted).unwrap();
         let old = fs::read_to_string(&previous).unwrap();
         let new = fs::read_to_string(&successor).unwrap();
-        assert!(old.to_ascii_lowercase().contains("superseded"));
-        assert!(old.contains("DEC-0002"));
-        assert!(new.contains("DEC-0001"));
+        assert_eq!(
+            parse_decision(&previous, &old).status,
+            Some(DecisionStatus::Superseded)
+        );
+        assert_eq!(
+            parse_decision(&previous, &old).superseded_by.as_deref(),
+            Some("DEC-0002")
+        );
+        assert_eq!(parse_decision(&successor, &new).supersedes, ["DEC-0001"]);
+        let links = parse_markdown(&fs::read_to_string(current).unwrap()).links;
+        assert_eq!(links, ["decisions/DEC-0002.md"]);
+        let requirement = parse_markdown(&fs::read_to_string(requirement).unwrap());
+        assert_eq!(
+            requirement.front_matter.unwrap().list("related_decisions"),
+            ["DEC-0002"]
+        );
+        let task = parse_markdown(&fs::read_to_string(linked).unwrap());
+        assert_eq!(task.task_status, Some(memhive_core::TaskStatus::Completed));
+        let task = task.front_matter.unwrap();
+        assert_eq!(
+            task.list("pending_decision_reviews"),
+            ["Review decision DEC-0002 replacing DEC-0001"]
+        );
+        assert!(task.get("verification_invalidated_by").is_some());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), unrelated_text);
     }
 
     #[test]

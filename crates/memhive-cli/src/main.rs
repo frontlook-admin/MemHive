@@ -26,6 +26,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(name = "__pdf-worker", hide = true)]
+    PdfWorker {
+        input: PathBuf,
+    },
     Setup {
         #[arg(long)]
         root: Option<PathBuf>,
@@ -126,11 +130,26 @@ enum TaskCommand {
 
 #[derive(Subcommand)]
 enum DocumentCommand {
-    Ingest { path: PathBuf },
-    Inspect { path: PathBuf },
-    Analyse { path: PathBuf },
-    Compare { left: PathBuf, right: PathBuf },
-    Status,
+    Ingest {
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        recursive: bool,
+    },
+    Inspect {
+        path: PathBuf,
+    },
+    Analyse {
+        path: PathBuf,
+    },
+    Compare {
+        left: PathBuf,
+        right: Option<PathBuf>,
+    },
+    Status {
+        id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -175,6 +194,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::PdfWorker { input } => memhive_document::pdf_worker(&input),
         Commands::Setup {
             root,
             non_interactive,
@@ -397,6 +417,7 @@ fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: boo
             &settings.knowledge_root,
             record.id.as_str(),
             &authorised_join(&settings.knowledge_root, &record.knowledge_path)?,
+            &record.workspace,
             query,
         )?;
         if json {
@@ -763,6 +784,7 @@ fn resume(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<
         &settings.knowledge_root,
         record.id.as_str(),
         &project_dir(&settings, &record)?,
+        &record.workspace,
     )?;
     print_text(&text, json, "resume")
 }
@@ -813,23 +835,29 @@ fn challenge(
 
 fn progress(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
     let (settings, record) = resolve_project(root, project)?;
-    let report = memhive_planning::progress(&project_dir(&settings, &record)?)?;
+    let report = memhive_planning::progress(&project_dir(&settings, &record)?, &record.workspace)?;
     if json {
         println!(
             "{}",
             serde_json::json!({
+                "milestone": report.milestone,
                 "completed": report.completed,
                 "verified": report.verified,
                 "in_progress": report.in_progress,
                 "remaining": report.remaining,
                 "blocked": report.blocked,
                 "needs_verification": report.needs_verification,
+                "verification_issues": report.verification_issues,
+                "pending_decision_reviews": report.pending_decision_reviews,
                 "next_action": report.next_action,
                 "weighted_percent": report.weighted_percent,
                 "limitation": report.limitation
             })
         );
     } else {
+        if let Some(milestone) = report.milestone {
+            println!("milestone: {milestone}");
+        }
         println!("completed: {}", report.completed.join(", "));
         println!("verified: {}", report.verified.join(", "));
         println!("in progress: {}", report.in_progress.join(", "));
@@ -839,6 +867,12 @@ fn progress(root: Option<PathBuf>, project: Option<String>, json: bool) -> Resul
             "needs verification: {}",
             report.needs_verification.join(", ")
         );
+        for issue in report.verification_issues {
+            println!("verification: {issue}");
+        }
+        for review in report.pending_decision_reviews {
+            println!("decision review: {review}");
+        }
         if let Some(next) = report.next_action {
             println!("next action: {next}");
         }
@@ -854,7 +888,7 @@ fn progress(root: Option<PathBuf>, project: Option<String>, json: bool) -> Resul
 
 fn handover(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
     let (settings, record) = resolve_project(root, project)?;
-    let text = memhive_planning::handover(&project_dir(&settings, &record)?)?;
+    let text = memhive_planning::handover(&project_dir(&settings, &record)?, &record.workspace)?;
     print_text(&text, json, "handover")
 }
 
@@ -876,7 +910,7 @@ fn document(
             print_json_or_debug(&extracted, json)
         }
         DocumentCommand::Analyse { path } => {
-            let (settings, record) = resolve_project(root.clone(), project.clone())?;
+            let (settings, record) = resolve_project(root, project)?;
             let extracted = memhive_document::inspect_for_project(
                 &settings.knowledge_root,
                 &project_dir(&settings, &record)?,
@@ -892,38 +926,76 @@ fn document(
         DocumentCommand::Compare { left, right } => {
             let (settings, record) = resolve_project(root, project)?;
             let dir = project_dir(&settings, &record)?;
-            memhive_document::inspect_for_project(
-                &settings.knowledge_root,
-                &dir,
-                Some(&record.workspace),
-                &left,
-            )?;
-            memhive_document::inspect_for_project(
-                &settings.knowledge_root,
-                &dir,
-                Some(&record.workspace),
-                &right,
-            )?;
-            print_text(&memhive_document::compare(&left, &right)?, json, "compare")
+            if let Some(right) = right {
+                let result = memhive_document::compare_for_project(
+                    &settings.knowledge_root,
+                    &dir,
+                    Some(&record.workspace),
+                    &left,
+                    &right,
+                )?;
+                print_text(&result, json, "compare")
+            } else {
+                let proposal = memhive_document::ingest_with_options(
+                    &settings.knowledge_root,
+                    record.id.as_str(),
+                    &dir,
+                    Some(&record.workspace),
+                    &left,
+                    settings.challenge_mode,
+                    true,
+                )?;
+                print_json_or_debug(&proposal, json)
+            }
         }
-        DocumentCommand::Status => {
+        DocumentCommand::Status { id } => {
             let (settings, record) = resolve_project(root, project)?;
-            print_text(
-                &memhive_document::status(&settings.knowledge_root, record.id.as_str())?,
-                json,
-                "status",
-            )
+            let status = if let Some(id) = id {
+                memhive_document::source_status(
+                    &settings.knowledge_root,
+                    record.id.as_str(),
+                    &project_dir(&settings, &record)?,
+                    Some(&record.workspace),
+                    &id,
+                )?
+            } else {
+                memhive_document::status(&settings.knowledge_root, record.id.as_str())?
+            };
+            print_text(&status, json, "status")
         }
-        DocumentCommand::Ingest { path } => {
+        DocumentCommand::Ingest {
+            path,
+            dry_run,
+            recursive,
+        } => {
             let (settings, record) = resolve_project(root, project)?;
-            let proposal = memhive_document::ingest(
-                &settings.knowledge_root,
-                record.id.as_str(),
-                &project_dir(&settings, &record)?,
-                Some(&record.workspace),
-                &path,
-            )?;
-            print_json_or_debug(&proposal, json)
+            let dir = project_dir(&settings, &record)?;
+            let ingest = |path: &Path| {
+                memhive_document::ingest_with_options(
+                    &settings.knowledge_root,
+                    record.id.as_str(),
+                    &dir,
+                    Some(&record.workspace),
+                    path,
+                    settings.challenge_mode,
+                    dry_run,
+                )
+            };
+            if recursive {
+                let paths = memhive_document::document_paths(
+                    &settings.knowledge_root,
+                    &dir,
+                    Some(&record.workspace),
+                    &path,
+                )?;
+                let proposals = paths
+                    .iter()
+                    .map(|path| ingest(path))
+                    .collect::<Result<Vec<_>>>()?;
+                print_json_or_debug(&proposals, json)
+            } else {
+                print_json_or_debug(&ingest(&path)?, json)
+            }
         }
     }
 }
@@ -977,7 +1049,7 @@ fn task(
             let path = memhive_planning::find_task(&dir, &id)?;
             let to = memhive_core::TaskStatus::parse(&status)
                 .ok_or_else(|| MemHiveError::msg(format!("unknown task status: {status}")))?;
-            memhive_planning::apply_task_transition(&path, to)?;
+            memhive_planning::apply_task_transition(&path, to, &record.workspace)?;
             print_text(&format!("{id} -> {}", to.as_str()), json, "task")
         }
     }

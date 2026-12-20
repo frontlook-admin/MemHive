@@ -35,3 +35,13 @@ Sources: `crates/`, `integrations/skills/miv/SKILL.md`, `.ai-local/prompts/plan-
 - OCR and image recognition
 - Semantic embeddings
 - Automatic MCP client rewriting
+
+## Implementation audit
+
+The supplied A1 and combined plan copies end mid-section. The audit used their available text and the A2 and A3 plans.
+
+| Plan | Fixed and checked | Remaining |
+| --- | --- | --- |
+| A1 | Search refreshes the selected project, ranks governing hits before the result limit, and commits index updates in SQLite transactions. Rebuild recovers a corrupted index from Markdown and cached documents. | Full setup and client installation workflow. Automatic capture remains keyword-based. |
+| A2 | Approved decisions update related plans and mark affected verification for review. Workspace fingerprints detect changed inputs and task evidence. Progress, requirement gaps, and handover surface stale verification. | Structured timeline and impact views. Challenge uses deterministic text and relationship checks. |
+| A3 | A bounded byte snapshot supplies both extraction and its hash. Reingesting a changed source replaces its derived entry. Recursive ingest, dry-run, hash comparison, and source status are available from the CLI. XLSX extraction preserves sparse cell locations and formulas. PDF workers enforce a deadline and memory limit on Windows and Linux. | Automatic document-change monitoring and review propagation. Knowledge comparison uses the first candidate for lookup. Some text formats keep whole-file provenance. |
