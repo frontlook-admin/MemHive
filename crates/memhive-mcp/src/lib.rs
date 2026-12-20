@@ -1,76 +1,28 @@
-//! MCP server named miv. Stdio JSON-RPC with Content-Length framing.
+//! Local MCP tools for MemHive project knowledge.
+
+mod stdio;
 
 use memhive_config::{default_registry_path, ProjectRegistry, ResolveQuery, Settings};
 use memhive_core::{MemHiveError, Result, MCP_SERVER_NAME, PRODUCT_NAME};
 use memhive_search::search;
 use memhive_storage::authorised_join;
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
-
-const MAX_FRAME_BYTES: usize = 1_048_576;
+use std::path::Path;
 
 pub fn serve_stdio() -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    let mut reader = stdin.lock();
-    while let Some(message) = read_message(&mut reader)? {
-        match handle_message(&message) {
-            Ok(Some(response)) => write_message(&mut stdout, &response)?,
-            Ok(None) => {}
-            Err(err) => {
-                let id = message.get("id").cloned().unwrap_or(Value::Null);
-                write_message(
-                    &mut stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": err.to_string() }
-                    }),
-                )?;
-            }
-        }
-    }
-    Ok(())
+    stdio::serve(None)
 }
 
-fn handle_message(message: &Value) -> Result<Option<Value>> {
-    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = message.get("id").cloned();
-    if id.is_none() {
-        return Ok(None);
+pub fn serve_stdio_for_workspace(workspace: &Path) -> Result<()> {
+    let workspace = std::fs::canonicalize(workspace)?;
+    if !workspace.is_dir() {
+        return Err(MemHiveError::msg("MCP workspace must be a directory"));
     }
-    let result = match method {
-        "initialize" => json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": MCP_SERVER_NAME, "version": "0.1.0" }
-        }),
-        "ping" => json!({}),
-        "tools/list" => json!({ "tools": tool_schemas() }),
-        "tools/call" => match call_tool(message.get("params").cloned().unwrap_or(json!({}))) {
-            Ok(value) => value,
-            Err(err) => json!({
-                "isError": true,
-                "content": [{ "type": "text", "text": err.to_string() }]
-            }),
-        },
-        _ => {
-            return Ok(Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("method not found: {method}") }
-            })));
-        }
-    };
-    Ok(Some(json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result
-    })))
+    stdio::serve(Some(&strip_verbatim(workspace)))
 }
 
-fn tool_schemas() -> Vec<Value> {
-    vec![
+fn tool_schemas(portable_names: bool) -> Vec<Value> {
+    let mut tools = vec![
         tool(
             "knowledge.search",
             "Search the active project's Markdown knowledge",
@@ -221,39 +173,63 @@ fn tool_schemas() -> Vec<Value> {
                 "required": ["id", "status"]
             }),
         ),
-    ]
+    ];
+    if portable_names {
+        for tool in &mut tools {
+            if let Some(name) = tool["name"].as_str() {
+                tool["name"] = json!(name.replace('.', "_"));
+            }
+        }
+    }
+    tools
 }
 
-fn tool(name: &str, description: &str, schema: Value) -> Value {
+fn tool(name: &str, description: &str, mut schema: Value) -> Value {
+    schema["properties"]["workspace"] = json!({
+        "type": "string",
+        "description": "Absolute path to the registered project workspace"
+    });
+    let writes_knowledge = matches!(
+        name,
+        "knowledge.decision_transition" | "knowledge.task_transition"
+    );
     json!({
         "name": name,
         "description": description,
-        "inputSchema": schema
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": !writes_knowledge && name != "knowledge.document_ingest",
+            "destructiveHint": writes_knowledge,
+            "openWorldHint": false
+        }
     })
 }
 
-fn call_tool(params: Value) -> Result<Value> {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    match name {
-        "knowledge.search" => tool_search(&args),
-        "knowledge.get_current" => tool_current(&args),
-        "knowledge.validate" => tool_validate(&args),
-        "knowledge.resolve_project" => tool_resolve(&args),
-        "knowledge.resume" => tool_resume(&args),
-        "knowledge.why" => tool_why(&args),
-        "knowledge.challenge" => tool_challenge(&args),
-        "knowledge.progress" => tool_progress(&args),
-        "knowledge.handover" => tool_handover(&args),
-        "knowledge.document_ingest" => tool_document_ingest(&args),
-        "knowledge.document_analyse" => tool_document_analyse(&args),
-        "knowledge.lessons" => tool_lessons(&args),
-        "knowledge.decision_transition" => tool_decision_transition(&args),
-        "knowledge.task_transition" => tool_task_transition(&args),
-        other => Ok(json!({
-            "isError": true,
-            "content": [{ "type": "text", "text": format!("unknown tool: {other}") }]
-        })),
+fn call_tool(params: &Value, workspace: Option<&Path>) -> Result<Value> {
+    let name = params["name"].as_str().unwrap_or_default();
+    let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+    if let Some(workspace) = workspace.filter(|_| args.get("workspace").is_none()) {
+        args["workspace"] = json!(workspace);
+    }
+    let operation = name
+        .strip_prefix("knowledge_")
+        .or_else(|| name.strip_prefix("knowledge."));
+    match operation {
+        Some("search") => tool_search(&args),
+        Some("get_current") => tool_current(&args),
+        Some("validate") => tool_validate(&args),
+        Some("resolve_project") => tool_resolve(&args),
+        Some("resume") => tool_resume(&args),
+        Some("why") => tool_why(&args),
+        Some("challenge") => tool_challenge(&args),
+        Some("progress") => tool_progress(&args),
+        Some("handover") => tool_handover(&args),
+        Some("document_ingest") => tool_document_ingest(&args),
+        Some("document_analyse") => tool_document_analyse(&args),
+        Some("lessons") => tool_lessons(&args),
+        Some("decision_transition") => tool_decision_transition(&args),
+        Some("task_transition") => tool_task_transition(&args),
+        _ => Ok(err_text(format!("unknown tool: {name}"))),
     }
 }
 
@@ -454,7 +430,7 @@ fn tool_document_ingest(args: &Value) -> Result<Value> {
         project.id.as_str(),
         &project_dir(&settings, &project)?,
         Some(&project.workspace),
-        std::path::Path::new(path),
+        &project.workspace.join(path),
         settings.challenge_mode,
         args.get("dry_run")
             .and_then(Value::as_bool)
@@ -475,7 +451,7 @@ fn tool_document_analyse(args: &Value) -> Result<Value> {
         project.id.as_str(),
         &project_dir(&settings, &project)?,
         Some(&project.workspace),
-        std::path::Path::new(path),
+        &project.workspace.join(path),
         settings.challenge_mode,
         true,
     )?;
@@ -532,71 +508,34 @@ fn tool_task_transition(args: &Value) -> Result<Value> {
 
 fn resolve_from_args(settings: &Settings, args: &Value) -> Result<memhive_config::ProjectRecord> {
     let registry = ProjectRegistry::load(&default_registry_path(&settings.knowledge_root))?;
-    let workspace = args
-        .get("workspace")
-        .and_then(Value::as_str)
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .map(|path| {
-            if path.exists() {
-                strip_verbatim(std::fs::canonicalize(&path).unwrap_or(path))
-            } else {
-                path
-            }
-        });
+    let project_id = args
+        .get("project_id")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| MemHiveError::msg("project_id must be a nonempty string"))
+        })
+        .transpose()?;
+    let workspace = if let Some(value) = args.get("workspace") {
+        let path = value
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| MemHiveError::msg("workspace must be an absolute path"))?;
+        Some(strip_verbatim(std::fs::canonicalize(path)?))
+    } else {
+        std::env::current_dir()
+            .ok()
+            .map(|path| strip_verbatim(std::fs::canonicalize(&path).unwrap_or(path)))
+    };
     let query = ResolveQuery {
-        project_id: args
-            .get("project_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        project_id: project_id.map(str::to_string),
         workspace,
         git_identity: None,
         alias: None,
     };
     Ok(registry.resolve(&query)?.clone())
-}
-
-fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
-    let mut content_length = None;
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(value) = trimmed.strip_prefix("Content-Length:") {
-            content_length = value.trim().parse::<usize>().ok();
-        }
-    }
-    let len = content_length.ok_or_else(|| MemHiveError::msg("missing Content-Length"))?;
-    if len > MAX_FRAME_BYTES {
-        let mut skipped = 0;
-        let mut buf = [0_u8; 8192];
-        while skipped < len {
-            let want = (len - skipped).min(buf.len());
-            let read = std::io::Read::read(reader, &mut buf[..want])?;
-            if read == 0 {
-                break;
-            }
-            skipped += read;
-        }
-        return Err(MemHiveError::msg("MCP frame exceeds size limit"));
-    }
-    let mut buf = vec![0_u8; len];
-    std::io::Read::read_exact(reader, &mut buf)?;
-    Ok(Some(serde_json::from_slice(&buf)?))
-}
-
-fn write_message(writer: &mut impl Write, value: &Value) -> Result<()> {
-    let body = serde_json::to_vec(value)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
-    writer.write_all(&body)?;
-    writer.flush()?;
-    Ok(())
 }
 
 fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {

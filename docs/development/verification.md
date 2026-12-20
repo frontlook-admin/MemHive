@@ -16,11 +16,13 @@ Results:
 - `cargo fmt --all -- --check`: exit 0
 - `cargo check --workspace`: exit 0
 - `cargo clippy --workspace --all-targets -- -D warnings`: no issues
-- `cargo test --workspace`: 60 passed
+- `cargo test --workspace`: 65 passed
 
 The Windows CLI smoke test exercised recursive dry-run ingest, proposal-only ingest, and source status before and after a file change. On the same machine, nine warm debug CLI searches had a median of 94.5 ms with 100 active-project records and 93.7 ms after adding 2,000 unrelated records. Timings include process startup.
 
 The follow-up Windows tests verified changed and deleted inputs, ignored Git output, approval-triggered plan updates, digital PDF extraction through the CLI, rejection of an over-limit worker allocation, and worker termination on timeout.
+
+The official TypeScript MCP SDK 1.32.3 connected to `miv` over stdio, listed its 14 tools, and resumed a registered workspace. Local Codex CLI, Gemini CLI, Claude Code, and Copilot CLI recognized their `miv` configurations in isolated checks. Automated tests cover modern discovery, legacy initialization, Content-Length framing, and client config shapes. Desktop GUI sessions were outside these checks.
 
 ## Implemented
 

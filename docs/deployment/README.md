@@ -6,9 +6,10 @@ Build on Windows:
 cargo build --release --workspace
 ```
 
-Install by placing `memhive.exe` on `PATH`, then run:
+Install from the repository, then run:
 
 ```powershell
+cargo install --path .\crates\memhive-cli --locked
 memhive setup
 ```
 
@@ -20,10 +21,10 @@ memhive setup --root "D:\Knowledge Root" --non-interactive
 
 The knowledge root is user-selected. Paths may contain spaces or Unicode. Administrator rights are not required.
 
-To register `miv` with an MCP client, point the client at:
+Generate the `miv` entry for your MCP client:
 
-```text
-memhive mcp serve
+```powershell
+memhive mcp config codex
 ```
 
-Copy `integrations/skills/miv/SKILL.md` into the client's skill directory when skill installation is requested.
+See [agent setup](../../integrations/mcp/README.md) for client names, config locations, and project selection. The optional [miv skill](../../integrations/skills/miv/SKILL.md) works alongside Caveman in hosts that support skills.

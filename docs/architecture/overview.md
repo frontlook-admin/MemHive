@@ -58,7 +58,7 @@ Approved external commands go through `CommandExecutor`. `FastshExecutor` calls 
 
 ## MCP boundary
 
-The MCP server is named `miv`. It speaks stdio JSON-RPC and exposes knowledge tools only. It does not wrap or call the fastsh MCP server, and it does not expose unrestricted shell execution. Compact tools include `knowledge.resume`, `knowledge.why`, `knowledge.challenge`, `knowledge.progress`, `knowledge.handover`, and `knowledge.document_ingest`.
+The `miv` MCP server exposes knowledge tools over newline-delimited stdio JSON-RPC. It also accepts legacy Content-Length framing. Tools include `knowledge_resume`, `knowledge_why`, `knowledge_challenge`, `knowledge_progress`, `knowledge_handover`, and `knowledge_document_ingest`. The [client setup guide](../../integrations/mcp/README.md) covers configuration and workspace selection.
 
 ## Knowledge authority
 

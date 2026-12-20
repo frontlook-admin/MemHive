@@ -9,6 +9,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod mcp_config;
+
 #[derive(Parser)]
 #[command(name = CLI_NAME, version, about = "MemHive knowledge engine")]
 struct Cli {
@@ -168,7 +170,16 @@ enum GitCommand {
 
 #[derive(Subcommand)]
 enum McpCommand {
-    Serve,
+    Serve {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    Config {
+        #[arg(value_enum)]
+        client: mcp_config::Client,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -221,9 +232,15 @@ fn run() -> Result<()> {
             command: GitCommand::Commit { message },
         } => git_commit(cli.root, cli.project, message, cli.json),
         Commands::Doctor => doctor(cli.root, cli.json),
-        Commands::Mcp {
-            command: McpCommand::Serve,
-        } => memhive_mcp::serve_stdio(),
+        Commands::Mcp { command } => match command {
+            McpCommand::Serve {
+                workspace: Some(workspace),
+            } => memhive_mcp::serve_stdio_for_workspace(&workspace),
+            McpCommand::Serve { workspace: None } => memhive_mcp::serve_stdio(),
+            McpCommand::Config { client, workspace } => {
+                mcp_config::print(client, workspace.as_deref())
+            }
+        },
         Commands::Hooks {
             command: HooksCommand::Handle { event, text },
         } => hooks_handle(&event, text, cli.json),

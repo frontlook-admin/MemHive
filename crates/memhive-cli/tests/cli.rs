@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn memhive() -> Command {
     Command::new(env!("CARGO_BIN_EXE_memhive"))
@@ -94,6 +95,84 @@ fn setup_register_search_and_validate() {
         "{}",
         String::from_utf8_lossy(&validate.stderr)
     );
+
+    let generated = memhive()
+        .args(["mcp", "config", "cursor", "--workspace"])
+        .arg(&workspace)
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    let config_json: serde_json::Value = serde_json::from_slice(&generated.stdout).unwrap();
+    let server = &config_json["mcpServers"]["miv"];
+    let executable = PathBuf::from(server["command"].as_str().unwrap());
+    assert!(executable.is_absolute());
+    let mut child = Command::new(executable)
+        .args(
+            server["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .env("MEMHIVE_CONFIG", &config)
+        .current_dir(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25"}}}}"#).unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"knowledge_search","arguments":{{"query":"isolated"}}}}}}"#).unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"knowledge.resolve_project"}}}}"#).unwrap();
+    drop(input);
+    let response = child.wait_with_output().unwrap();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let replies: Vec<serde_json::Value> = String::from_utf8(response.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+    assert!(replies[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("auth.md"));
+    assert!(replies[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&project_id));
+}
+
+#[test]
+fn mcp_config_uses_each_agent_clients_server_schema() {
+    for (client, container, transport) in [
+        ("gemini-cli", "mcpServers", None),
+        ("claude-desktop", "mcpServers", None),
+        ("claude-cli", "mcpServers", Some("stdio")),
+        ("github-copilot", "servers", Some("stdio")),
+        ("copilot-cli", "mcpServers", Some("local")),
+    ] {
+        let output = memhive().args(["mcp", "config", client]).output().unwrap();
+        assert!(output.status.success(), "{client}");
+        let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let server = &config[container]["miv"];
+        assert!(PathBuf::from(server["command"].as_str().unwrap()).is_absolute());
+        assert_eq!(server["args"], serde_json::json!(["mcp", "serve"]));
+        assert_eq!(server["type"].as_str(), transport);
+    }
+    let output = memhive()
+        .args(["mcp", "config", "codex-cli"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let config = String::from_utf8(output.stdout).unwrap();
+    assert!(config.starts_with("[mcp_servers.miv]"));
+    assert!(config.contains("args = [\"mcp\",\"serve\"]"));
 }
 
 #[test]

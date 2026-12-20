@@ -47,6 +47,8 @@ Machine-specific settings are stored in the user configuration directory, not in
 
 Setup is safe to rerun. Existing Markdown is not overwritten.
 
+Generate an MCP configuration with `memhive mcp config <client>`. The [agent setup guide](integrations/mcp/README.md) covers Cursor, Codex, Gemini, Claude, GitHub Copilot, and Caveman.
+
 ## Implemented commands
 
 ```text
@@ -65,6 +67,7 @@ memhive git status
 memhive git commit
 memhive doctor
 memhive mcp serve
+memhive mcp config <client> [--workspace <path>]
 memhive hooks handle --event SessionStart
 memhive uninstall
 memhive resume
