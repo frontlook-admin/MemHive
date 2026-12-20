@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120" role="img">
+<title>MemHive gold app icon</title>
+<defs>
+<linearGradient id="gold-icon" x1=".1" y1="0" x2=".84" y2="1"><stop offset="0" stop-color="#ffce36"/><stop offset="0.5" stop-color="#ffb516"/><stop offset="1" stop-color="#ff9000"/></linearGradient>
+<filter id="shadow" x="-.3" y="-.3" width="1.6" height="1.7"><feDropShadow dx="0" dy="5" stdDeviation="4" flood-color="#171d26" flood-opacity=".2"/></filter>
+</defs>
+<rect x="9" y="7" width="102" height="102" rx="25" fill="url(#gold-icon)" filter="url(#shadow)"/>
+<g transform="translate(22 16) scale(0.147 0.147)">
+<path d="M233 24Q259 9 284 24L468 131Q500 149 500 185V376Q500 407 472 424L287 534Q259 550 231 534L43 424Q15 407 15 376V185Q15 150 45 132ZM243 60 64 165Q51 174 51 191V369Q51 386 67 395L241 498Q260 508 278 498L451 396Q465 387 465 369V191Q465 174 450 165L277 60Q260 50 243 60Z" fill="#fff9e5" fill-rule="evenodd"/>
+<g transform="translate(126 213) scale(1 1)">
+<path d="M0-33Q2-34 5-32L27-18Q31-16 31-11V16Q31 20 27 22L5 35Q1 37-3 35L-27 21Q-31 19-31 14V-13Q-31-17-27-19Z" fill="#fff9e5"/>
+</g>
+<g transform="translate(93 272) scale(0.98 0.98)">
+<path d="M0-33Q2-34 5-32L27-18Q31-16 31-11V16Q31 20 27 22L5 35Q1 37-3 35L-27 21Q-31 19-31 14V-13Q-31-17-27-19Z" fill="#fff9e5"/>
+</g>
+<g transform="translate(421 316) scale(0.98 0.98)">
+<path d="M0-33Q2-34 5-32L27-18Q31-16 31-11V16Q31 20 27 22L5 35Q1 37-3 35L-27 21Q-31 19-31 14V-13Q-31-17-27-19Z" fill="#fff9e5"/>
+</g>
+<g transform="translate(449 370) scale(0.89 0.89)">
+<path d="M0-33Q2-34 5-32L27-18Q31-16 31-11V16Q31 20 27 22L5 35Q1 37-3 35L-27 21Q-31 19-31 14V-13Q-31-17-27-19Z" fill="#fff9e5"/>
+</g>
+<path d="M147 347 241 398Q260 408 279 397L369 346 381 355Q394 366 377 378L278 434Q259 445 241 434L138 378Q121 365 138 352Z" fill="#fff9e5"/>
+<path d="M146 297 242 347Q260 357 278 347L368 298 378 305Q394 314 378 326L278 381Q259 392 241 382L138 325Q120 314 138 302Z" fill="#fff9e5"/>
+<path d="m301 327 40-22v77l-20-19-20 24Z" fill="#fff9e5" stroke="#ef9a08" stroke-width="7" stroke-linejoin="round"/>
+<path d="M139 251 248 201Q260 195 272 201L376 253Q397 265 378 276L277 330Q259 341 240 330L137 276Q121 266 139 251Z" fill="#fff9e5"/>
+<path d="M249 153Q240 134 223 129M268 153Q276 135 295 128" fill="none" stroke="#f4f9ff" stroke-width="8" stroke-linecap="round"/>
+<path d="M241 178Q234 155 254 149 259 147 266 149 283 156 277 178Z" fill="#fff9e5"/>
+<path d="M236 181C212 155 183 139 165 150 141 160 150 188 170 198 191 210 218 202 236 181ZM281 181C307 155 334 140 353 150 375 160 367 188 347 199 325 210 299 202 281 181Z" fill="#fff9e5"/>
+<path d="M259 185C288 185 305 207 307 227 309 252 287 269 260 298 233 269 210 252 211 228 212 203 233 185 259 185Z" fill="#ed9b0b" stroke="#fff9e5" stroke-width="5"/>
+<path d="M220 227C224 182 294 182 298 227 274 214 245 215 220 227ZM225 246Q260 224 294 245L286 257Q260 246 234 258ZM245 269Q259 263 274 269L260 283Z" fill="#fff9ec"/>
+</g>
+</svg>
