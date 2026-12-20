@@ -1,0 +1,8 @@
+/target/
+**/*.rs.bk
+.memhive/
+*.db
+*.db-journal
+.env
+.env.*
+*.pdb

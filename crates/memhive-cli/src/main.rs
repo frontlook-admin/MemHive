@@ -1,0 +1,657 @@
+use clap::{Parser, Subcommand};
+use memhive_config::{default_registry_path, ProjectRegistry, ResolveQuery, Settings};
+use memhive_core::{MemHiveError, Result, CLI_NAME, PRODUCT_NAME};
+use memhive_executor::{find_fastsh, preferred_executor, CommandRequest};
+use memhive_git::{knowledge_commit_candidates, GitRepo, GitWorkflow};
+use memhive_storage::{initialise_project, initialise_root};
+use std::env;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = CLI_NAME, version, about = "MemHive knowledge engine")]
+struct Cli {
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
+    #[arg(long, global = true)]
+    project: Option<String>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Setup {
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        non_interactive: bool,
+    },
+    Register {
+        workspace: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Projects,
+    Current,
+    Search {
+        query: String,
+    },
+    Capture {
+        text: String,
+    },
+    Audit,
+    Compact {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Validate {
+        #[arg(long)]
+        all: bool,
+    },
+    Index {
+        #[command(subcommand)]
+        command: IndexCommand,
+    },
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
+    Doctor,
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+    Uninstall,
+}
+
+#[derive(Subcommand)]
+enum IndexCommand {
+    Rebuild,
+}
+
+#[derive(Subcommand)]
+enum GitCommand {
+    Status,
+    Commit {
+        #[arg(long)]
+        message: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    Serve,
+}
+
+#[derive(Subcommand)]
+enum HooksCommand {
+    Handle {
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        text: Option<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Setup {
+            root,
+            non_interactive,
+        } => setup(root.or(cli.root), non_interactive),
+        Commands::Register { workspace, name } => register(cli.root, workspace, name, cli.json),
+        Commands::Projects => projects(cli.root, cli.json),
+        Commands::Current => current(cli.root, cli.project, cli.json),
+        Commands::Search { query } => search(cli.root, cli.project, &query, cli.json),
+        Commands::Capture { text } => capture(&text, cli.json),
+        Commands::Audit => audit(cli.root, cli.json),
+        Commands::Compact { dry_run } => compact(cli.root, dry_run, cli.json),
+        Commands::Validate { all } => validate(cli.root, cli.project, all, cli.json),
+        Commands::Index {
+            command: IndexCommand::Rebuild,
+        } => index_rebuild(cli.root, cli.json),
+        Commands::Git {
+            command: GitCommand::Status,
+        } => git_status(cli.root, cli.json),
+        Commands::Git {
+            command: GitCommand::Commit { message },
+        } => git_commit(cli.root, cli.project, message, cli.json),
+        Commands::Doctor => doctor(cli.root, cli.json),
+        Commands::Mcp {
+            command: McpCommand::Serve,
+        } => memhive_mcp::serve_stdio(),
+        Commands::Hooks {
+            command: HooksCommand::Handle { event, text },
+        } => hooks_handle(&event, text, cli.json),
+        Commands::Uninstall => uninstall(),
+    }
+}
+
+fn setup(root: Option<PathBuf>, non_interactive: bool) -> Result<()> {
+    let mut settings = if non_interactive {
+        let root =
+            root.ok_or_else(|| MemHiveError::msg("non-interactive setup requires --root"))?;
+        Settings::new(root)
+    } else {
+        interactive_settings(root)?
+    };
+    if let Ok(existing) = Settings::load() {
+        if existing.knowledge_root != settings.knowledge_root
+            && settings.knowledge_root.as_os_str().is_empty()
+        {
+            settings.knowledge_root = existing.knowledge_root;
+        }
+    }
+    initialise_root(&settings.knowledge_root)?;
+    if settings.git_versioning {
+        GitRepo::native().init_if_needed(&settings.knowledge_root)?;
+    }
+    if settings.index_sync {
+        memhive_search::rebuild(&settings.knowledge_root)?;
+    }
+    settings.save()?;
+    println!(
+        "{PRODUCT_NAME} configured at {}",
+        settings.knowledge_root.display()
+    );
+    Ok(())
+}
+
+fn interactive_settings(root: Option<PathBuf>) -> Result<Settings> {
+    let default_root = root.unwrap_or_else(|| PathBuf::from("Knowledge"));
+    let knowledge_root = PathBuf::from(prompt(
+        "Knowledge root directory",
+        Some(&default_root.display().to_string()),
+    )?);
+    let mut settings = Settings::new(knowledge_root);
+    settings.git_versioning = prompt_bool("Enable Git versioning?", true)?;
+    settings.automatic_capture = prompt_bool("Enable automatic knowledge capture?", false)?;
+    settings.index_sync = prompt_bool("Enable automatic index synchronisation?", true)?;
+    settings.compaction = prompt_bool("Enable knowledge compaction?", false)?;
+    settings.semantic_search = prompt_bool("Enable local semantic search?", false)?;
+    settings.fastsh = prompt_bool("Configure fastsh?", find_fastsh().is_some())?;
+    settings.mcp = prompt_bool("Configure supported MCP clients?", true)?;
+    settings.skill = prompt_bool("Install the miv skill?", true)?;
+    settings.hooks = prompt_bool("Install supported lifecycle hooks?", false)?;
+    Ok(settings)
+}
+
+fn register(
+    root: Option<PathBuf>,
+    workspace: PathBuf,
+    name: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let settings = load_settings(root)?;
+    let workspace = dunce_canonicalize(&workspace)?;
+    if !workspace.exists() {
+        return Err(MemHiveError::msg(format!(
+            "workspace does not exist: {}",
+            workspace.display()
+        )));
+    }
+    let display = name.unwrap_or_else(|| {
+        workspace
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project".to_string())
+    });
+    let git = GitRepo::native();
+    let identity = git.identity(&workspace)?;
+    let registry_path = default_registry_path(&settings.knowledge_root);
+    let mut registry = ProjectRegistry::load(&registry_path)?;
+    let record = registry.register(display.clone(), workspace, identity)?;
+    initialise_project(&settings.knowledge_root, &record.knowledge_path, &display)?;
+    registry.save(&registry_path)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&record)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        println!("{} {}", record.id, record.name);
+    }
+    Ok(())
+}
+
+fn projects(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    let registry = ProjectRegistry::load(&default_registry_path(&settings.knowledge_root))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&registry)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else if registry.projects.is_empty() {
+        println!("no registered projects");
+    } else {
+        for project in registry.projects {
+            println!(
+                "{}  {}  {}",
+                project.id,
+                project.name,
+                project.workspace.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn current(root: Option<PathBuf>, project: Option<String>, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let path = settings
+        .knowledge_root
+        .join(&record.knowledge_path)
+        .join("CURRENT.md");
+    let text = std::fs::read_to_string(&path)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "project_id": record.id.as_str(), "path": path, "text": text })
+        );
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+fn search(root: Option<PathBuf>, project: Option<String>, query: &str, json: bool) -> Result<()> {
+    let (settings, record) = resolve_project(root, project)?;
+    let hits = memhive_search::search(&settings.knowledge_root, record.id.as_str(), query, 5)?;
+    if hits.is_empty() {
+        return Err(MemHiveError::msg(
+            "insufficient evidence: no matching records and CURRENT.md is missing",
+        ));
+    }
+    if json {
+        let payload: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "project_id": hit.project_id,
+                    "path": hit.path,
+                    "title": hit.title,
+                    "status": hit.status,
+                    "governing": hit.governing,
+                    "excerpt": hit.excerpt
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        for hit in hits {
+            println!("{}  {}  {}", hit.path, hit.status, hit.title);
+            println!("{}", hit.excerpt);
+        }
+    }
+    Ok(())
+}
+
+fn capture(text: &str, json: bool) -> Result<()> {
+    let candidate = memhive_capture::classify(text);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": format!("{:?}", candidate.kind),
+                "status": format!("{:?}", candidate.status),
+                "text": candidate.text
+            })
+        );
+    } else {
+        println!("{:?} {:?}", candidate.kind, candidate.status);
+        println!("{}", candidate.text);
+        println!("proposal only; not accepted");
+    }
+    Ok(())
+}
+
+fn audit(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    let report = memhive_compactor::audit(&settings.knowledge_root)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "files": report.files,
+                "bytes": report.bytes,
+                "estimated_tokens": report.estimated_tokens,
+                "duplicate_paragraphs": report.duplicate_paragraphs,
+                "large_files": report.large_files
+            })
+        );
+    } else {
+        println!("files: {}", report.files);
+        println!("bytes: {}", report.bytes);
+        println!("estimated tokens: {}", report.estimated_tokens);
+        println!("duplicate paragraphs: {}", report.duplicate_paragraphs);
+    }
+    Ok(())
+}
+
+fn compact(root: Option<PathBuf>, dry_run: bool, json: bool) -> Result<()> {
+    if !dry_run {
+        return Err(MemHiveError::Unsupported(
+            "compact apply requires review; rerun with --dry-run",
+        ));
+    }
+    let settings = load_settings(root)?;
+    let plans = memhive_compactor::plan_compact(&settings.knowledge_root)?;
+    if json {
+        let payload: Vec<_> = plans
+            .iter()
+            .map(|plan| {
+                serde_json::json!({
+                    "path": plan.path,
+                    "original_tokens": plan.original_tokens,
+                    "proposed_tokens": plan.proposed_tokens
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else if plans.is_empty() {
+        println!("no deterministic compaction proposals");
+    } else {
+        for plan in plans {
+            println!(
+                "{}  {} -> {}",
+                plan.path.display(),
+                plan.original_tokens,
+                plan.proposed_tokens
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate(root: Option<PathBuf>, project: Option<String>, all: bool, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    let issues = if all {
+        memhive_validator::validate_root(&settings.knowledge_root)?
+    } else {
+        let (_, record) = resolve_project(Some(settings.knowledge_root.clone()), project)?;
+        memhive_validator::validate_project(
+            &settings.knowledge_root,
+            &settings.knowledge_root.join(record.knowledge_path),
+        )?
+    };
+    if json {
+        let payload: Vec<_> = issues
+            .iter()
+            .map(|issue| serde_json::json!({ "path": issue.path, "message": issue.message }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else if issues.is_empty() {
+        println!("validation passed");
+    } else {
+        for issue in &issues {
+            println!("{}: {}", issue.path.display(), issue.message);
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(MemHiveError::Validation(format!(
+            "{} issue(s)",
+            issues.len()
+        )))
+    }
+}
+
+fn index_rebuild(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    let manifest = memhive_search::rebuild(&settings.knowledge_root)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&manifest)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        println!("indexed {} file(s)", manifest.files.len());
+    }
+    Ok(())
+}
+
+fn git_status(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let settings = load_settings(root)?;
+    let status = GitRepo::native().status(&settings.knowledge_root)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "porcelain": status.porcelain,
+                "staged": status.staged,
+                "unstaged": status.unstaged
+            })
+        );
+    } else if status.porcelain.trim().is_empty() {
+        println!("clean");
+    } else {
+        print!("{}", status.porcelain);
+    }
+    Ok(())
+}
+
+fn git_commit(
+    root: Option<PathBuf>,
+    project: Option<String>,
+    message: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let settings = load_settings(root)?;
+    let repo = GitRepo::native();
+    let status = repo.status(&settings.knowledge_root)?;
+    let paths = knowledge_commit_candidates(&settings.knowledge_root, &status.porcelain);
+    if paths.is_empty() {
+        return Err(MemHiveError::Git("nothing to commit".to_string()));
+    }
+    let scope = project.unwrap_or_else(|| "root".to_string());
+    let message = message.unwrap_or_else(|| format!("knowledge({scope}): update records"));
+    let commit = repo.commit_paths(&settings.knowledge_root, &paths, &message)?;
+    if json {
+        println!("{}", serde_json::json!({ "commit": commit }));
+    } else {
+        println!("{commit}");
+    }
+    Ok(())
+}
+
+fn doctor(root: Option<PathBuf>, json: bool) -> Result<()> {
+    let mut checks = Vec::new();
+    match load_settings(root) {
+        Ok(settings) => {
+            checks.push((
+                "config",
+                true,
+                settings.knowledge_root.display().to_string(),
+            ));
+            checks.push((
+                "knowledge_root",
+                settings.knowledge_root.exists(),
+                settings.knowledge_root.display().to_string(),
+            ));
+            checks.push((
+                "index",
+                memhive_search::index_path(&settings.knowledge_root).exists(),
+                "disposable SQLite index".to_string(),
+            ));
+            let git =
+                CommandRequest::git(settings.knowledge_root.clone(), vec!["--version".into()]);
+            let git_ok = preferred_executor(settings.fastsh)
+                .execute(&git)
+                .map(|result| result.exit_code == 0)
+                .unwrap_or(false);
+            checks.push(("git", git_ok, "git executable".to_string()));
+            checks.push((
+                "fastsh",
+                find_fastsh().is_some(),
+                find_fastsh()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "native fallback".to_string()),
+            ));
+        }
+        Err(err) => checks.push(("config", false, err.to_string())),
+    }
+    let failed = checks.iter().any(|(_, ok, _)| !ok);
+    if json {
+        let payload: Vec<_> = checks
+            .iter()
+            .map(|(name, ok, detail)| serde_json::json!({ "name": name, "ok": ok, "detail": detail }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        for (name, ok, detail) in &checks {
+            println!("{}  {}  {}", if *ok { "ok" } else { "fail" }, name, detail);
+        }
+    }
+    if failed {
+        Err(MemHiveError::msg("doctor found problems"))
+    } else {
+        Ok(())
+    }
+}
+
+fn hooks_handle(event: &str, text: Option<String>, json: bool) -> Result<()> {
+    let event = match event {
+        "SessionStart" => memhive_hooks::LifecycleEvent::SessionStart,
+        "TaskStart" => memhive_hooks::LifecycleEvent::TaskStart,
+        "TaskCompleted" => memhive_hooks::LifecycleEvent::TaskCompleted,
+        "SessionEnd" => memhive_hooks::LifecycleEvent::SessionEnd,
+        "FilesChanged" => memhive_hooks::LifecycleEvent::FilesChanged,
+        "KnowledgeUpdated" => memhive_hooks::LifecycleEvent::KnowledgeUpdated,
+        other => return Err(MemHiveError::msg(format!("unknown hook event: {other}"))),
+    };
+    let response = memhive_hooks::handle(memhive_hooks::HookRequest { event, text })?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&response)
+                .map_err(|err| MemHiveError::msg(err.to_string()))?
+        );
+    } else {
+        println!("{}", response.action);
+        if let Some(candidate) = response.candidate {
+            println!("{candidate}");
+        }
+    }
+    Ok(())
+}
+
+fn uninstall() -> Result<()> {
+    let config = memhive_config::config_file()?;
+    if config.exists() {
+        std::fs::remove_file(&config)?;
+    }
+    println!("removed machine configuration; knowledge root was not deleted");
+    Ok(())
+}
+
+fn load_settings(root: Option<PathBuf>) -> Result<Settings> {
+    let mut settings = Settings::load()?;
+    if let Some(root) = root {
+        settings.knowledge_root = root;
+    }
+    Ok(settings)
+}
+
+fn resolve_project(
+    root: Option<PathBuf>,
+    project: Option<String>,
+) -> Result<(Settings, memhive_config::ProjectRecord)> {
+    let settings = load_settings(root)?;
+    let registry = ProjectRegistry::load(&default_registry_path(&settings.knowledge_root))?;
+    let cwd = env::current_dir()?;
+    let identity = GitRepo::native().identity(&cwd).ok().flatten();
+    let record = registry
+        .resolve(&ResolveQuery {
+            project_id: project,
+            workspace: Some(cwd),
+            git_identity: identity,
+            alias: None,
+        })?
+        .clone();
+    Ok((settings, record))
+}
+
+fn prompt(label: &str, default: Option<&str>) -> Result<String> {
+    match default {
+        Some(value) => print!("{label} [{value}]: "),
+        None => print!("{label}: "),
+    }
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let value = line.trim();
+    if value.is_empty() {
+        default
+            .map(str::to_string)
+            .ok_or_else(|| MemHiveError::msg(format!("{label} is required")))
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn prompt_bool(label: &str, default: bool) -> Result<bool> {
+    let hint = if default { "Y/n" } else { "y/N" };
+    let value = prompt(
+        &format!("{label} ({hint})"),
+        Some(if default { "y" } else { "n" }),
+    )?;
+    Ok(matches!(
+        value.to_ascii_lowercase().as_str(),
+        "y" | "yes" | "true" | "1"
+    ))
+}
+
+fn dunce_canonicalize(path: &Path) -> Result<PathBuf> {
+    if !path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    let canonical = std::fs::canonicalize(path)?;
+    let text = canonical.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        Ok(PathBuf::from(stripped))
+    } else {
+        Ok(canonical)
+    }
+}

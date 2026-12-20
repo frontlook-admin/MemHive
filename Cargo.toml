@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/memhive-core",
+    "crates/memhive-config",
+    "crates/memhive-storage",
+    "crates/memhive-parser",
+    "crates/memhive-validator",
+    "crates/memhive-graph",
+    "crates/memhive-search",
+    "crates/memhive-capture",
+    "crates/memhive-compactor",
+    "crates/memhive-git",
+    "crates/memhive-executor",
+    "crates/memhive-mcp",
+    "crates/memhive-hooks",
+    "crates/memhive-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/frontlook-admin/MemHive"
+rust-version = "1.80"
+
+[workspace.dependencies]
+memhive-core = { path = "crates/memhive-core" }
+memhive-config = { path = "crates/memhive-config" }
+memhive-storage = { path = "crates/memhive-storage" }
+memhive-parser = { path = "crates/memhive-parser" }
+memhive-validator = { path = "crates/memhive-validator" }
+memhive-graph = { path = "crates/memhive-graph" }
+memhive-search = { path = "crates/memhive-search" }
+memhive-capture = { path = "crates/memhive-capture" }
+memhive-compactor = { path = "crates/memhive-compactor" }
+memhive-git = { path = "crates/memhive-git" }
+memhive-executor = { path = "crates/memhive-executor" }
+memhive-mcp = { path = "crates/memhive-mcp" }
+memhive-hooks = { path = "crates/memhive-hooks" }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+hex = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+tempfile = "3"
