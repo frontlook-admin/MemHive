@@ -1,3 +1,5 @@
+![MemHive — Persistent Engineering Memory](assets/branding/memhive-banner.png)
+
 # MemHive
 
 One Hive. Every Project. Persistent Memory.
